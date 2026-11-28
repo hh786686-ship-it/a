@@ -207,9 +207,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create samsung-r2t2-a16-v0.28.0 \
+          gh release create samsung-r2t2-a16-v0.29.0 \
             build/app/outputs/flutter-apk/app-release.apk#LiveChinese-R2T2-A16.apk \
             --target "$GITHUB_SHA" \
-            --title "Live Chinese R2T2 – Samsung A16 v0.28.0" \
-            --notes "Adds explicit-device NNAPI dense-operation diagnostic and optional ONNX encoder CPU versus NNAPI hybrid profiling using existing v0.27 model. No new model download required if already installed. Existing overlay unchanged. Device results required; no claim of latency improvement." \
+            --title "Live Chinese R2T2 – Samsung A16 v0.29.0" \
+            --notes "Fix diagnostic isolate message serialization with top-level worker and explicit string arguments. Reuses existing v0.27 encoder and Q3 model; overlay unchanged. Physical-device accelerator results pending." \
             --prerelease

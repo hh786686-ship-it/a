@@ -61,6 +61,30 @@ String acceleratorProbe(List<String> paths) {
   return text;
 }
 
+void acceleratorProbeWorker(List<Object> message) {
+  final reply = message[0] as SendPort;
+  try {
+    final paths = (message[1] as List).cast<String>();
+    reply.send(['ok', acceleratorProbe(paths)]);
+  } catch (e) {
+    reply.send(['error', e.toString()]);
+  }
+}
+
+Future<String> runAcceleratorProbe(List<String> paths) async {
+  final port = ReceivePort();
+  Isolate? worker;
+  try {
+    worker = await Isolate.spawn(acceleratorProbeWorker, <Object>[port.sendPort, List<String>.of(paths)], onError: port.sendPort, onExit: port.sendPort);
+    final result = await port.first.timeout(const Duration(minutes: 10));
+    if (result is List && result.length == 2 && result[0] == 'ok') return result[1] as String;
+    throw StateError(result is List ? result.join(': ') : 'Accelerator worker exited without a result');
+  } finally {
+    worker?.kill(priority: Isolate.immediate);
+    port.close();
+  }
+}
+
 void main() => runApp(const MaterialApp(
   home: LiveCaptions(), debugShowCheckedModeBanner: false,
 ));
@@ -404,7 +428,7 @@ class _LiveCaptionsState extends State<LiveCaptions> {
       final valid = await _verifyEncoder(file);
       final dir = await getApplicationSupportDirectory();
       final paths = [valid ? file.path : '', '${dir.path}/lc-ort-profile'];
-      final report = await Isolate.run(() => acceleratorProbe(paths));
+      final report = await runAcceleratorProbe(paths);
       if (!mounted) return;
       setState(() => _status = 'Accelerator diagnostic finished.');
       await showDialog<void>(context:context,builder:(ctx)=>AlertDialog(title:const Text('Hardware accelerator test'),content:SingleChildScrollView(child:SelectableText(report + (valid ? '' : '\n\nExisting ONNX encoder not found. Dense device probe only.'))),actions:[TextButton(onPressed:()=>Clipboard.setData(ClipboardData(text:report)),child:const Text('Copy result')),TextButton(onPressed:()=>Navigator.pop(ctx),child:const Text('Close'))]));
