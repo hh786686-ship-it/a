@@ -207,9 +207,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create samsung-r2t2-a16-v0.31.0 \
+          gh release create samsung-r2t2-a16-v0.32.0 \
             build/app/outputs/flutter-apk/app-release.apk#LiveChinese-R2T2-A16.apk \
             --target "$GITHUB_SHA" \
-            --title "Live Chinese R2T2 – Samsung A16 v0.31.0" \
-            --notes "Explicit-device FP32 dense benchmarks at 64, 256, 512, 1024 and 2048, including execution setup and teardown. Separate selectable sizes and crash-stage tracking. Existing models and overlay retained. Physical device result pending." \
+            --title "Live Chinese R2T2 – Samsung A16 v0.32.0" \
+            --notes "Adaptive contiguous audio batching to reduce repeated inference overhead, 30-second bounded queue, optional NNAPI execution provider for installed mixed-precision ONNX encoder with CPU session-creation fallback. Existing models and overlay retained. Decoder remains GGUF CPU or existing Vulkan option. Physical latency and accuracy unverified." \
             --prerelease

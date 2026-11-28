@@ -129,14 +129,18 @@ void recognitionWorker(SendPort parent) async {
         );
         final onnxPath = message['onnxPath'] as String? ?? '';
         setNativeEnv('LIVECHINESE_ONNX_ENCODER', onnxPath);
+        setNativeEnv('LIVECHINESE_ONNX_NNAPI', message['nnapi'] == true ? '1' : '0');
+        var nnapiEnabled = false;
         if (onnxPath.isNotEmpty) {
           final prepare = ffi.DynamicLibrary.open('libcrispasr.so').lookupFunction<ffi.Int32 Function(ffi.Pointer<Utf8>, ffi.Int32), int Function(ffi.Pointer<Utf8>, int)>('livechinese_onnx_prepare');
           final p = onnxPath.toNativeUtf8();
           try { if (prepare(p, message['threads'] as int? ?? 4) != 1) throw StateError('ONNX encoder could not be loaded'); }
           finally { calloc.free(p); }
+          final enabled = ffi.DynamicLibrary.open('libcrispasr.so').lookupFunction<ffi.Int32 Function(), int Function()>('livechinese_onnx_nnapi_enabled');
+          nnapiEnabled = enabled() == 1;
         }
         session!.setMaxNewTokens(64);
-        parent.send({'type': 'ready', 'kind': 0});
+        parent.send({'type': 'ready', 'kind': 0, 'nnapi': nnapiEnabled});
       } catch (e) {
         try { session?.close(); } catch (_) {}
         session = null;
@@ -282,6 +286,7 @@ class _LiveCaptionsState extends State<LiveCaptions> {
   int _gpuLayers = 0;
   bool _useQ3 = true;
   bool _useOnnx = false;
+  bool _useNnapi = false;
   bool _downloadEncoder = false;
   Future<File> _onnxPath() async => File('${(await _modelPath()).parent.path}/$onnxFile');
   Future<bool> _verifyEncoder(File file) async {
@@ -346,7 +351,9 @@ class _LiveCaptionsState extends State<LiveCaptions> {
   void _pumpAudio() {
     if (!_listening || _inFlight || _pendingAudio.length < 32000) return;
     final queued = _pendingAudio.takeBytes();
-    final count = math.min(queued.length, 32000);
+    // When inference falls behind, amortise prompt/encoder overhead over
+    // contiguous audio rather than repeatedly decoding one-second fragments.
+    final count = math.min(queued.length ~/ 2 * 2, 32000 * 4);
     _inFlight = true;
     _decodeStart = DateTime.now();
     _decodePhase = 'Queued for worker';
@@ -672,7 +679,7 @@ class _LiveCaptionsState extends State<LiveCaptions> {
       _updates!.listen((message) {
         if (message is SendPort) {
           _send = message;
-          _send!.send({'op': 'load', 'path': model.path, 'layers': layers, 'threads': _cpuThreads, 'compact': _compactCache, 'cpuCache': _cpuCache, 'encoderGpu': _encoderGpu, 'outputGpu': _outputGpu, 'flash': _flashAttention, 'onnxPath': encoderPath?.path ?? ''});
+          _send!.send({'op': 'load', 'path': model.path, 'layers': layers, 'threads': _cpuThreads, 'compact': _compactCache, 'cpuCache': _cpuCache, 'encoderGpu': _encoderGpu, 'outputGpu': _outputGpu, 'flash': _flashAttention, 'onnxPath': encoderPath?.path ?? '', 'nnapi': _useOnnx && _useNnapi});
         } else if ((message == null || message is List) && mounted) {
           _micSub?.cancel();
           unawaited(_recorder.stop());
@@ -684,7 +691,7 @@ class _LiveCaptionsState extends State<LiveCaptions> {
           switch (message['type']) {
             case 'ready':
               unawaited(_clearLoadMarker());
-              setState(() { _loadingModel = false; _loaded = true; _status = _useOnnx ? 'Hybrid ONNX encoder + GGUF decoder ready.' : (layers > 0 ? '$layers GPU layers requested. Tap Start listening.' : 'CPU mode ready. Tap Start listening.'); });
+              setState(() { _loadingModel = false; _loaded = true; _status = _useOnnx ? (message['nnapi'] == true ? 'NNAPI provider enabled + CPU decoder. Actual hardware placement unverified.' : 'ONNX CPU encoder + GGUF decoder ready.') : (layers > 0 ? '$layers GPU layers requested. Tap Start listening.' : 'CPU mode ready. Tap Start listening.'); });
               break;
             case 'started':
               setState(() => _status = 'Listening to phone speaker…');
@@ -771,12 +778,12 @@ class _LiveCaptionsState extends State<LiveCaptions> {
           setState(() => _micLevel = math.sqrt(sum / (bytes.length ~/ 2)));
         }
         _pendingAudio.add(bytes);
-        if (_pendingAudio.length > 32000 * 6) {
+        if (_pendingAudio.length > 32000 * 30) {
           final queued = _pendingAudio.takeBytes();
-          final excess = queued.length - 32000 * 6;
+          final excess = queued.length - 32000 * 30;
           _skippedBytes += excess;
           _pendingAudio.add(Uint8List.sublistView(queued, excess));
-          if (mounted) setState(() => _status = 'CPU cannot keep up; older audio skipped.');
+          if (mounted) setState(() => _status = 'Recognition cannot keep up; 30-second queue exceeded, older audio skipped.');
         }
         _pumpAudio();
       }, onError: (Object e) { if (mounted) setState(() => _status = 'Microphone stream error: $e'); });
@@ -830,6 +837,7 @@ class _LiveCaptionsState extends State<LiveCaptions> {
           DropdownButton<int>(dropdownColor: const Color(0xff243044), value: _gpuLayers, style: const TextStyle(color: Colors.white), items: const [DropdownMenuItem(value: 0, child: Text('CPU only')), DropdownMenuItem(value: 1, child: Text('GPU 1 layer')), DropdownMenuItem(value: 2, child: Text('GPU 2 layers (default)')), DropdownMenuItem(value: 3, child: Text('GPU 3 layers')), DropdownMenuItem(value: 4, child: Text('GPU 4 layers')), DropdownMenuItem(value: 6, child: Text('GPU 6 layers')), DropdownMenuItem(value: 8, child: Text('GPU 8 layers')), DropdownMenuItem(value: 12, child: Text('GPU 12 layers')), DropdownMenuItem(value: 16, child: Text('GPU 16 layers'))], onChanged: (v) { if (v != null) setState(() => _gpuLayers = v); }),
         if (!_loaded && !_loadingModel && _updates == null && !_checkingRecovery) ...[
           SwitchListTile(title: const Text('Experimental ONNX encoder (extra download)', style: TextStyle(color: Colors.white)), value: _useOnnx, onChanged: (_downloading || _transferring) ? null : (v) => setState(() { _useOnnx = v; if(v) { _gpuLayers=0; _encoderGpu=false; } })),
+          if (_useOnnx) SwitchListTile(title: const Text('Use NNAPI for ONNX encoder (experimental)', style: TextStyle(color: Colors.white)), subtitle: const Text('CPU decoder retained. Driver may fail; no speed guarantee.', style: TextStyle(color: Colors.white70)), value: _useNnapi, onChanged: (v) => setState(() => _useNnapi = v)),
           if (_useOnnx) TextButton(onPressed: _downloading ? (_downloadEncoder ? _pause : null) : () => _downloadFile(true), child: Text(_downloading && _downloadEncoder ? 'Pause encoder download' : 'Download optional encoder (${(onnxBytes/1000000).round()} MB)')),
           SwitchListTile(title: const Text('Compact Q8 KV cache', style: TextStyle(color: Colors.white)), value: _compactCache, onChanged: (v) => setState(() => _compactCache = v)),
           SwitchListTile(title: const Text('Output matrix on GPU (experimental)', style: TextStyle(color: Colors.white)), value: _outputGpu, onChanged: (v) => setState(() => _outputGpu = v)),

@@ -18,6 +18,7 @@ struct Encoder {
     OrtSession* session=nullptr;
     OrtMemoryInfo* memory=nullptr;
     std::string path;
+    bool requested_nnapi=false, enabled_nnapi=false;
     ~Encoder(){ reset(); if(lib) dlclose(lib); }
     void check(OrtStatus* s) {
         if(!s) return;
@@ -30,10 +31,12 @@ struct Encoder {
         if(session)api->ReleaseSession(session);
         if(memory)api->ReleaseMemoryInfo(memory);
         if(env)api->ReleaseEnv(env);
-        session=nullptr;memory=nullptr;env=nullptr;path.clear();
+        session=nullptr;memory=nullptr;env=nullptr;path.clear();requested_nnapi=false;enabled_nnapi=false;
     }
     void open(const char* p,int threads){
-        if(session && path==p)return;
+        const char* flag=std::getenv("LIVECHINESE_ONNX_NNAPI");
+        const bool want=flag && *flag=='1';
+        if(session && path==p && requested_nnapi==want)return;
         reset();
         if(!lib)lib=dlopen("libonnxruntime.so",RTLD_NOW|RTLD_LOCAL);
         if(!lib)throw std::runtime_error("ONNX Runtime unavailable");
@@ -46,7 +49,23 @@ struct Encoder {
             check(api->SetIntraOpNumThreads(opts,std::max(1,threads)));
             check(api->SetInterOpNumThreads(opts,1));
             check(api->SetSessionGraphOptimizationLevel(opts,ORT_ENABLE_ALL));
-            check(api->CreateSession(env,p,opts,&session));
+            if(want){
+                auto append=reinterpret_cast<OrtStatus*(*)(OrtSessionOptions*,uint32_t)>(dlsym(lib,"OrtSessionOptionsAppendExecutionProvider_Nnapi"));
+                // CPU_DISABLED excludes the NNAPI reference device, not ORT CPU fallback.
+                // USE_FP16 is intentionally not enabled: it may alter recognition accuracy.
+                if(append){ OrtStatus* st=append(opts,4); if(!st)enabled_nnapi=true; else api->ReleaseStatus(st); }
+            }
+            OrtStatus* st=api->CreateSession(env,p,opts,&session);
+            if(st && enabled_nnapi){
+                api->ReleaseStatus(st); if(session){api->ReleaseSession(session);session=nullptr;}
+                api->ReleaseSessionOptions(opts);opts=nullptr;enabled_nnapi=false;
+                check(api->CreateSessionOptions(&opts));
+                check(api->SetIntraOpNumThreads(opts,std::max(1,threads)));
+                check(api->SetInterOpNumThreads(opts,1));
+                check(api->SetSessionGraphOptimizationLevel(opts,ORT_ENABLE_ALL));
+                st=api->CreateSession(env,p,opts,&session);
+            }
+            check(st); requested_nnapi=want;
             check(api->CreateCpuMemoryInfo(OrtArenaAllocator,OrtMemTypeDefault,&memory));
             path=p;
             api->ReleaseSessionOptions(opts);
@@ -82,6 +101,7 @@ static std::string previous_path;
 static int previous_frames=0;
 static int previous_rows=0;
 static bool used=false;
+static bool previous_nnapi=false;
 static float* encode(const char* path,const float* mel,int frames,int threads,int* rows,int* dim){
     std::lock_guard<std::mutex> lock(mutex);
     used=false;
@@ -95,11 +115,11 @@ static float* encode(const char* path,const float* mel,int frames,int threads,in
             int n=std::min(800,frames-start);
             std::vector<float> chunk(size_t(128)*n);
             for(int f=0;f<128;f++)std::memcpy(chunk.data()+size_t(f)*n,mel+size_t(f)*frames+start,size_t(n)*sizeof(float));
-            bool hit=start==0 && n==800 && previous_frames==800 && previous_path==path && previous_mel==chunk;
+            bool hit=start==0 && n==800 && previous_frames==800 && previous_path==path && previous_nnapi==encoder.enabled_nnapi && previous_mel==chunk;
             int r=0;std::vector<float> y;
             if(hit){y=previous_embeddings;r=previous_rows;}
             else y=encoder.run(chunk.data(),n,r);
-            if(start==0 && n==800){previous_mel=chunk;previous_embeddings=y;previous_rows=r;previous_frames=n;previous_path=path;}
+            if(start==0 && n==800){previous_mel=chunk;previous_embeddings=y;previous_rows=r;previous_frames=n;previous_path=path;previous_nnapi=encoder.enabled_nnapi;}
             all.insert(all.end(),y.begin(),y.end());total+=r;
         }
         auto* out=static_cast<float*>(std::malloc(all.size()*sizeof(float)));
@@ -108,6 +128,7 @@ static float* encode(const char* path,const float* mel,int frames,int threads,in
     }catch(const std::exception& e){std::fprintf(stderr,"LiveChinese ONNX encoder: %s\n",e.what());return nullptr;}
 }
 }
+extern "C" __attribute__((visibility("default"))) int livechinese_onnx_nnapi_enabled(){std::lock_guard<std::mutex> lock(lcort::mutex);return lcort::encoder.enabled_nnapi?1:0;}
 extern "C" __attribute__((visibility("default"))) int livechinese_onnx_used(){std::lock_guard<std::mutex> lock(lcort::mutex);return lcort::used?1:0;}
 extern "C" __attribute__((visibility("default"))) int livechinese_onnx_prepare(const char* path,int threads){
     std::lock_guard<std::mutex> lock(lcort::mutex);
