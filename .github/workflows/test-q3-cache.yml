@@ -1,4 +1,4 @@
-name: Verify actual CLI Mandarin streaming path
+name: Benchmark persistent exact decoder prefix cache
 on:
   workflow_dispatch:
   push:
@@ -75,7 +75,44 @@ jobs:
           p.write_text(s)
           PY
           cmake --build engine/build --target crispasr-cli -j 2
-          CRISPASR_QWEN3_STREAM_STEP_MS=1000 CRISPASR_QWEN3_STREAM_LOOKAHEAD_MS=0 timeout 600 python3 engine/tools/qwen3_stream_client.py -m q3.gguf -f test.wav -o results/corrected.json --step-ms 1000 --lookahead-ms 0 -t 4
+          CRISPASR_QWEN3_STREAM_STEP_MS=1000 CRISPASR_QWEN3_STREAM_LOOKAHEAD_MS=0 /usr/bin/time -f 'uncached wall seconds=%e' timeout 600 python3 engine/tools/qwen3_stream_client.py -m q3.gguf -f test.wav -o results/corrected.json --step-ms 1000 --lookahead-ms 0 -t 4
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path('engine/src/core/qwen3_stream_model.h')
+          s=p.read_text()
+          old='qwen3_asr_kv_reset(ctx_);\n    int n_t = 0, vocab = 0;\n    float* logits = qwen3_asr_run_llm_kv(ctx_, emb, prompt_len, 0, &n_t, &vocab);'
+          assert s.count(old)==1
+          # Scope reuse to the benchmark's single session. The context is
+          # exclusively owned by the websocket session during this test.
+          # Fixed cache allocation avoids implicit cache loss from growth.
+          new='''static thread_local qwen3_asr_context* previous_ctx = nullptr;
+              static thread_local std::vector<float> previous_prompt;
+              static thread_local int previous_dim = 0;
+              int reused = 0;
+              if (previous_ctx == ctx_ && previous_dim == pdim &&
+                  prompt_len + max_new + 16 <= 4096) {
+                  const int limit = std::min(prompt_len - 1, (int)(previous_prompt.size() / pdim));
+                  while (reused < limit &&
+                         std::memcmp(previous_prompt.data() + (size_t)reused * pdim,
+                                     emb + (size_t)reused * pdim,
+                                     (size_t)pdim * sizeof(float)) == 0) ++reused;
+              }
+              if (!reused) qwen3_asr_kv_reset(ctx_);
+              int n_t = 0, vocab = 0;
+              float* logits = qwen3_asr_run_llm_kv(ctx_, emb + (size_t)reused * pdim,
+                                                  prompt_len - reused, reused, &n_t, &vocab);
+              previous_prompt.clear();
+              previous_ctx = nullptr;
+              if (logits && prompt_len + max_new + 16 <= 4096) {
+                  previous_prompt.assign(emb, emb + (size_t)prompt_len * pdim);
+                  previous_ctx = ctx_;
+                  previous_dim = pdim;
+              }
+              fprintf(stderr, "LC_CACHE reused=%d prompt=%d\\n", reused, prompt_len);'''
+          p.write_text(s.replace(old,new))
+          PY
+          cmake --build engine/build --target crispasr-cli -j 2
+          CRISPASR_QWEN3_STREAM_STEP_MS=1000 CRISPASR_QWEN3_STREAM_LOOKAHEAD_MS=0 /usr/bin/time -f 'cached wall seconds=%e' timeout 600 python3 engine/tools/qwen3_stream_client.py -m q3.gguf -f test.wav -o results/cached.json --step-ms 1000 --lookahead-ms 0 -t 4
           python3 - <<'PY'
           import json, re
           from pathlib import Path
@@ -88,11 +125,17 @@ jobs:
           assert 'LC_MANDARIN_STREAM_ACTIVE' in Path('results/corrected.json.server.log').read_text(), 'Patched CLI adapter was not exercised'
           corrected=json.loads(Path('results/corrected.json').read_text())
           assert normalize(corrected['completed'])==expected, 'Corrected streaming failed exact Mandarin transcript gate'
+          cached=json.loads(Path('results/cached.json').read_text())
+          assert cached['completed']==corrected['completed'], 'Cache changed final output'
+          assert [c['after_text'] for c in cached['calls']]==[c['after_text'] for c in corrected['calls']], 'Cache changed intermediate hypotheses'
+          hits=[int(n) for n in re.findall(r'LC_CACHE reused=(\d+)',Path('results/cached.json.server.log').read_text())]
+          print('Cache reused tokens per update:',hits)
+          assert len(hits)>1 and max(hits)>0, 'No observed cache reuse'
           PY
       - name: Upload benchmark logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: q3-mandarin-stream
+          name: q3-persistent-cache
           path: results/
           if-no-files-found: warn
