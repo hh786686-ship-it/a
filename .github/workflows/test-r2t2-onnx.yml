@@ -1,0 +1,79 @@
+name: Confucius R2T2 ONNX encoder feasibility
+on:
+  workflow_dispatch:
+  push:
+    branches: [build-r2t2-samsung-a16-20261124]
+    paths: ['.github/workflows/test-r2t2-onnx.yml']
+permissions:
+  contents: read
+jobs:
+  encoder:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install pinned exporter
+        run: |
+          git clone https://github.com/andrewleech/qwen3-asr-onnx.git exporter
+          git -C exporter checkout 4aee2ae0c355c7bc33bd5c09befec9e9eabd4b50
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install -r exporter/requirements.txt qwen-asr
+      - name: Export actual Confucius encoder
+        run: |
+          mkdir -p results
+          cd exporter
+          /usr/bin/time -v python export.py --model netease-youdao/Confucius4-R2T2 --skip-decoder --output ../model --opset 17 2>&1 | tee ../results/export.log
+        shell: bash
+      - name: Quantize encoder and compare output
+        shell: bash
+        run: |
+          cd exporter
+          python quantize.py --input ../model --output ../model 2>&1 | tee ../results/quantize.log
+          cd ..
+          python - <<'PY' | tee results/benchmark.log
+          import onnxruntime as ort, numpy as np, time, pathlib, json
+          opt=ort.SessionOptions()
+          opt.intra_op_num_threads=4
+          opt.inter_op_num_threads=1
+          a=ort.InferenceSession('model/encoder.onnx',opt,providers=['CPUExecutionProvider'])
+          b=ort.InferenceSession('model/encoder.int8.onnx',opt,providers=['CPUExecutionProvider'])
+          print('inputs',[(i.name,i.shape,i.type) for i in a.get_inputs()])
+          print('outputs',[(i.name,i.shape,i.type) for i in a.get_outputs()])
+          # Only support the documented single-input mel graph here. Stop
+          # explicitly if export has a different interface.
+          assert len(a.get_inputs())==len(b.get_inputs())==1
+          inp=a.get_inputs()[0]
+          assert len(inp.shape)==3 and inp.type=='tensor(float)'
+          rng=np.random.default_rng(42)
+          for frames in (100,800,1600):
+              shape=[1,128,frames]
+              for i,dim in enumerate(inp.shape):
+                  if isinstance(dim,int): shape[i]=dim
+              x=rng.normal(-0.5,0.3,shape).astype(np.float32)
+              ys=[]
+              for name,sess in [('fp32',a),('int8',b)]:
+                  feed={sess.get_inputs()[0].name:x}
+                  sess.run(None,feed)
+                  times=[]
+                  for _ in range(3):
+                      t=time.perf_counter()
+                      y=sess.run(None,feed)[0]
+                      times.append(time.perf_counter()-t)
+                  ys.append(y)
+                  print(name,shape,'median_ms',1000*np.median(times),'output_shape',y.shape)
+              assert ys[0].shape==ys[1].shape
+              assert np.isfinite(ys[1]).all()
+              cosine=float(np.vdot(ys[0],ys[1])/(np.linalg.norm(ys[0])*np.linalg.norm(ys[1])+1e-12))
+              print('cosine',cosine)
+              assert cosine>0.95,'Encoder INT8 drift exceeds preliminary tolerance'
+          print('Encoder file sizes:',[(p.name,p.stat().st_size) for p in pathlib.Path('model').glob('*.onnx')])
+          PY
+      - name: Upload diagnostics only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: onnx-encoder-diagnostics
+          path: results/
+          if-no-files-found: warn
