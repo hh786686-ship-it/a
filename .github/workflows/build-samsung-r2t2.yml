@@ -44,6 +44,52 @@ jobs:
           p.write_text(text.replace("android {", 'android {\n    androidResources { noCompress += "gguf" }', 1))
           PY
           printf '\norg.gradle.vfs.watch=false\norg.gradle.parallel=false\n' >> android/gradle.properties
+      - name: Export optional ONNX encoder and pin metadata
+        working-directory: samsung-r2t2
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m venv /tmp/lc-onnx-env
+          source /tmp/lc-onnx-env/bin/activate
+          git clone https://github.com/andrewleech/qwen3-asr-onnx.git /tmp/lc-exporter
+          git -C /tmp/lc-exporter checkout 4aee2ae0c355c7bc33bd5c09befec9e9eabd4b50
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install -r /tmp/lc-exporter/requirements.txt qwen-asr
+          mkdir -p /tmp/lc-model
+          (cd /tmp/lc-exporter && python export.py --model netease-youdao/Confucius4-R2T2 --skip-decoder --output /tmp/lc-model --opset 18)
+          python - <<'PY'
+          import onnx, pathlib, hashlib, re
+          from onnxruntime.quantization import quantize_dynamic, QuantType
+          root=pathlib.Path('/tmp/lc-model')
+          source=str(root/'encoder.onnx')
+          graph=onnx.load(source,load_external_data=False).graph
+          weights={t.name for t in graph.initializer}
+          nodes=[n for n in graph.node if n.op_type=='MatMul' and len(n.input)>1 and n.input[1] in weights]
+          ffn=[n for n in nodes if any(k in (n.name+' '+n.input[1]).lower() for k in ('fc1','fc2','ffn','mlp'))]
+          if not ffn:
+              dims={t.name:tuple(t.dims) for t in graph.initializer}
+              ffn=[n for n in nodes if len(dims[n.input[1]])==2 and max(dims[n.input[1]])>=3072 and min(dims[n.input[1]])>=512 and max(dims[n.input[1]])/min(dims[n.input[1]])>=2.5]
+          group=ffn[len(ffn)//4:len(ffn)*3//4]
+          assert group
+          dest=root/'mixed.onnx'
+          quantize_dynamic(source,str(dest),op_types_to_quantize=['MatMul'],nodes_to_quantize=[n.name for n in group],weight_type=QuantType.QInt8,per_channel=True,use_external_data_format=True)
+          model=onnx.load(str(dest),load_external_data=True)
+          out=pathlib.Path('confucius-encoder.onnx')
+          onnx.save(model,str(out),save_as_external_data=False)
+          assert out.stat().st_size<2_000_000_000
+          import numpy as np, onnxruntime as ort
+          opts=ort.SessionOptions();opts.intra_op_num_threads=4
+          sess=ort.InferenceSession(str(out),opts,providers=['CPUExecutionProvider'])
+          y=sess.run(None,{'mel':np.zeros((1,128,100),np.float32)})[0]
+          assert y.shape==(1,13,2048) and np.isfinite(y).all()
+          with out.open('rb') as f: digest=hashlib.file_digest(f,'sha256').hexdigest()
+          p=pathlib.Path('lib/main.dart')
+          s=p.read_text().replace('const onnxBytes = 0; // LC_ONNX_BYTES',f'const onnxBytes = {out.stat().st_size}; // LC_ONNX_BYTES').replace("const onnxHash = 'UNBUILT'; // LC_ONNX_HASH",f"const onnxHash = '{digest}'; // LC_ONNX_HASH")
+          assert digest in s
+          p.write_text(s)
+          print('ONNX encoder',out.stat().st_size,digest)
+          PY
+          rm -rf /tmp/lc-model /tmp/lc-exporter /tmp/lc-onnx-env ~/.cache/huggingface ~/.cache/pip
       - name: Install and verify Android engine
         working-directory: samsung-r2t2
         run: |
@@ -56,6 +102,12 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y glslc glslang-tools libvulkan-dev spirv-headers
           git clone --depth 1 --branch v0.8.55 --recurse-submodules --shallow-submodules https://github.com/CrispStrobe/CrispASR.git /tmp/crispasr-vulkan
+          # Pin Android ORT runtime and C API header to the same version.
+          curl -fL --retry 3 https://repo.maven.apache.org/maven2/com/microsoft/onnxruntime/onnxruntime-android/1.22.0/onnxruntime-android-1.22.0.aar -o /tmp/lc-ort.aar
+          unzip -q /tmp/lc-ort.aar 'jni/arm64-v8a/libonnxruntime.so' -d /tmp/lc-ort
+          mkdir -p /tmp/lc-ort-headers
+          curl -fL --retry 3 https://raw.githubusercontent.com/microsoft/onnxruntime/v1.22.0/include/onnxruntime/core/session/onnxruntime_c_api.h -o /tmp/lc-ort-headers/onnxruntime_c_api.h
+          cp native_onnx/livechinese_ort.h /tmp/crispasr-vulkan/src/
           python3 scripts/tune_qwen3.py /tmp/crispasr-vulkan
           spirv_config="$(dpkg -L spirv-headers | grep -iE '/spirv-headers(config|-config)[.]cmake' | head -1)"
           test -f "$spirv_config"
@@ -71,10 +123,11 @@ jobs:
             -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-29 \
             -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DCMAKE_CXX_SCAN_FOR_MODULES=OFF -DCMAKE_CXX_MODULE_STD=OFF -DCMAKE_CXX_COMPILER_IMPORT_STD= \
             -DCRISPASR_BUILD_TESTS=OFF -DCRISPASR_BUILD_EXAMPLES=OFF -DCRISPASR_BUILD_SERVER=OFF \
-            -DGGML_CPU_ARM_ARCH=armv8.2-a+dotprod -DGGML_VULKAN=ON -DVulkan_INCLUDE_DIR=/tmp/vulkan-headers/include -DCMAKE_CXX_FLAGS=-I/tmp/vulkan-headers/include -DCMAKE_C_FLAGS=-I/tmp/vulkan-headers/include -DSPIRV-Headers_DIR="$(dirname "$spirv_config")" -DCMAKE_FIND_ROOT_PATH_MODE_PACKAGE=BOTH -DVulkan_GLSLC_EXECUTABLE="$(command -v glslc)"
+            -DGGML_CPU_ARM_ARCH=armv8.2-a+dotprod -DGGML_VULKAN=ON -DVulkan_INCLUDE_DIR=/tmp/vulkan-headers/include -DCMAKE_CXX_FLAGS="-I/tmp/vulkan-headers/include -I/tmp/lc-ort-headers" -DCMAKE_C_FLAGS=-I/tmp/vulkan-headers/include -DSPIRV-Headers_DIR="$(dirname "$spirv_config")" -DCMAKE_FIND_ROOT_PATH_MODE_PACKAGE=BOTH -DVulkan_GLSLC_EXECUTABLE="$(command -v glslc)"
           cmake --build /tmp/crispasr-vulkan/build --target crispasr-lib -j 2
           dest="$PWD/android/app/src/main/jniLibs/arm64-v8a"
           find /tmp/crispasr-vulkan/build/src /tmp/crispasr-vulkan/build/ggml/src -name 'lib*.so' -exec cp -L {} "$dest/" \;
+          cp /tmp/lc-ort/jni/arm64-v8a/libonnxruntime.so "$dest/"
           test -f "$dest/libggml-vulkan.so"
           readelf -d "$dest/libggml-vulkan.so"
           strip="$sdk/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
@@ -113,6 +166,7 @@ jobs:
               assert "lib/arm64-v8a/libcrispasr.so" in z.namelist()
               assert "lib/arm64-v8a/libomp.so" in z.namelist()
               assert "lib/arm64-v8a/libggml-vulkan.so" in z.namelist()
+              assert "lib/arm64-v8a/libonnxruntime.so" in z.namelist()
               import re, subprocess, tempfile, os, json
               sdk = pathlib.Path(os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT") or "/usr/local/lib/android/sdk")
               ndk = sdk / "ndk" / "27.2.12479018"
@@ -197,9 +251,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create samsung-r2t2-a16-v0.26.0 \
+          gh release create samsung-r2t2-a16-v0.27.0 \
             build/app/outputs/flutter-apk/app-release.apk#LiveChinese-R2T2-A16.apk \
+            confucius-encoder.onnx \
             --target "$GITHUB_SHA" \
-            --title "Live Chinese R2T2 – Samsung A16 v0.26.0" \
-            --notes "Enables windowed audio encoder. Six synthetic Mandarin sentences passed exact transcript validation on Linux with Q3; Android accuracy and latency remain unverified. Existing Q3 and Q4 files, storage manager and overlay retained. Four CPU threads default. No new model required." \
+            --title "Live Chinese R2T2 – Samsung A16 v0.27.0" \
+            --notes "Experimental optional ONNX INT8 mixed encoder with original GGUF decoder and existing overlay. Separate encoder download required only for hybrid mode. CPU fallback available by selecting standard mode. Android emulator launch only; ARM inference, NPU acceleration and latency not verified." \
             --prerelease

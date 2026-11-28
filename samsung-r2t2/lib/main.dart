@@ -23,6 +23,12 @@ const q3File = 'confucius4-r2t2-q3_k.gguf';
 const q3Bytes = 1221091264;
 const q3Hash = '95f7fb5d4d2d52abbfbb86157a7cbdff0ac58be4c983a3fb40c89fbe0fcf86cb';
 
+// Generated in the release workflow from the exact published encoder.
+const onnxUrl = 'https://github.com/hh786686-ship-it/a/releases/download/samsung-r2t2-a16-v0.27.0/confucius-encoder.onnx';
+const onnxFile = 'confucius-encoder.onnx';
+const onnxBytes = 0; // LC_ONNX_BYTES
+const onnxHash = 'UNBUILT'; // LC_ONNX_HASH
+
 void main() => runApp(const MaterialApp(
   home: LiveCaptions(), debugShowCheckedModeBanner: false,
 ));
@@ -64,6 +70,14 @@ void recognitionWorker(SendPort parent) async {
           message['path'] as String,
           backend: 'qwen3', useGpu: layers > 0, nThreads: message['threads'] as int? ?? 4, nGpuLayers: layers, flashAttn: message['flash'] == true, verbosity: 1,
         );
+        final onnxPath = message['onnxPath'] as String? ?? '';
+        setNativeEnv('LIVECHINESE_ONNX_ENCODER', onnxPath);
+        if (onnxPath.isNotEmpty) {
+          final prepare = ffi.DynamicLibrary.open('libcrispasr.so').lookupFunction<ffi.Int32 Function(ffi.Pointer<Utf8>, ffi.Int32), int Function(ffi.Pointer<Utf8>, int)>('livechinese_onnx_prepare');
+          final p = onnxPath.toNativeUtf8();
+          try { if (prepare(p, message['threads'] as int? ?? 4) != 1) throw StateError('ONNX encoder could not be loaded'); }
+          finally { calloc.free(p); }
+        }
         session!.setMaxNewTokens(64);
         parent.send({'type': 'ready', 'kind': 0});
       } catch (e) {
@@ -210,6 +224,13 @@ class _LiveCaptionsState extends State<LiveCaptions> {
   bool _loadingModel = false;
   int _gpuLayers = 0;
   bool _useQ3 = true;
+  bool _useOnnx = false;
+  bool _downloadEncoder = false;
+  Future<File> _onnxPath() async => File('${(await _modelPath()).parent.path}/$onnxFile');
+  Future<bool> _verifyEncoder(File file) async {
+    if (onnxBytes <= 0 || !await file.exists() || await file.length() != onnxBytes) return false;
+    return (await sha256.bind(file.openRead()).first).toString() == onnxHash;
+  }
   String get modelUrl => _useQ3 ? q3Url : q4Url;
   String get modelFile => _useQ3 ? q3File : q4File;
   int get modelBytes => _useQ3 ? q3Bytes : q4Bytes;
@@ -254,7 +275,7 @@ class _LiveCaptionsState extends State<LiveCaptions> {
       if (!mounted) return;
       setState(() {
         _checkingRecovery = false;
-        if (interrupted) { _gpuLayers = 0; _status = 'Previous GPU load interrupted. CPU selected for safe recovery.'; }
+        if (interrupted) { _gpuLayers = 0; _useOnnx = false; _status = 'Previous experimental load interrupted. CPU selected for safe recovery.'; }
       });
       await _clearLoadMarker();
     });
@@ -353,7 +374,7 @@ class _LiveCaptionsState extends State<LiveCaptions> {
       await for (final entry in selected.parent.list(followLinks: false)) {
         if (entry is! File) continue;
         final name = entry.uri.pathSegments.last.toLowerCase();
-        if (!name.endsWith('.gguf') && !name.endsWith('.gguf.part') && !name.endsWith('.gguf.import')) continue;
+        if (!name.endsWith('.gguf') && !name.endsWith('.gguf.part') && !name.endsWith('.gguf.import') && !name.endsWith('.onnx') && !name.endsWith('.onnx.part')) continue;
         files.add(entry);
         sizes.add(await entry.length());
       }
@@ -373,7 +394,7 @@ class _LiveCaptionsState extends State<LiveCaptions> {
         actions: [TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel'))],
       ));
       if (choice == null || !mounted) return;
-      final targets = choice == -1 ? files.where((f) => f.path != selected.path && f.path != '${selected.path}.part').toList() : [files[choice]];
+      final targets = choice == -1 ? files.where((f) => f.path != selected.path && f.path != '${selected.path}.part' && !(_useOnnx && (f.path.endsWith('/$onnxFile') || f.path.endsWith('/$onnxFile.part')))).toList() : [files[choice]];
       if (targets.isEmpty) { setState(() => _status = 'No unused models to delete.'); return; }
       final confirm = await showDialog<bool>(context: context, builder: (ctx) => AlertDialog(
         title: const Text('Delete downloaded model files?'),
@@ -430,33 +451,40 @@ class _LiveCaptionsState extends State<LiveCaptions> {
     }
   }
 
-  Future<void> _download() async {
+  Future<void> _download() async { await _downloadFile(false); }
+
+  Future<void> _downloadFile(bool encoder) async {
     if (_downloading || _loaded || _loadingModel || _transferring || _checkingRecovery) return;
     _pauseDownload = false;
+    _downloadEncoder = encoder;
+    final expectedBytes = encoder ? onnxBytes : modelBytes;
+    final url = encoder ? onnxUrl : modelUrl;
+    if (expectedBytes <= 0) return;
     setState(() { _downloading = true; _status = 'Checking model and free space…'; });
     try {
-      final file = await _modelPath();
-      if (_modelVerified || await _verifyModel(file)) {
-        _modelVerified = true;
+      final file = encoder ? await _onnxPath() : await _modelPath();
+      Future<bool> verify(File f) => encoder ? _verifyEncoder(f) : _verifyModel(f);
+      if ((!encoder && _modelVerified) || await verify(file)) {
+        if (!encoder) _modelVerified = true;
         if (mounted) setState(() { _progress = 1; _status = 'Verified model ready. Tap Load model.'; });
         return;
       }
       // Keep just one file. A partial download is renamed in place after verification.
       if (await file.exists()) await file.delete();
       final partial = File('${file.path}.part');
-      if (await partial.exists() && await partial.length() > modelBytes) await partial.delete();
+      if (await partial.exists() && await partial.length() > expectedBytes) await partial.delete();
       for (var attempt = 0; attempt < 5 && !_pauseDownload; attempt++) {
         final offset = await partial.exists() ? await partial.length() : 0;
-        if (offset == modelBytes) break;
+        if (offset == expectedBytes) break;
         final free = await _overlay.invokeMethod<int>('availableStorage', {'path': file.parent.path});
-        if (free != null && free < modelBytes - offset + 64 * 1024 * 1024) {
+        if (free != null && free < expectedBytes - offset + 64 * 1024 * 1024) {
           throw StateError('Not enough internal storage for remaining model bytes.');
         }
         final client = HttpClient()..connectionTimeout = const Duration(seconds: 25)..autoUncompress = false;
         _downloadClient = client;
         RandomAccessFile? output;
         try {
-          final request = await client.getUrl(Uri.parse(modelUrl)).timeout(const Duration(seconds: 30));
+          final request = await client.getUrl(Uri.parse(url)).timeout(const Duration(seconds: 30));
           request.headers.set(HttpHeaders.acceptEncodingHeader, 'identity');
           request.headers.set(HttpHeaders.rangeHeader, 'bytes=$offset-');
           final response = await request.close().timeout(const Duration(seconds: 45));
@@ -464,7 +492,7 @@ class _LiveCaptionsState extends State<LiveCaptions> {
           if (response.statusCode == 206) {
             final match = RegExp(r'^bytes (\d+)-(\d+)/(\d+)$').firstMatch(range ?? '');
             if (match == null || int.parse(match.group(1)!) != offset ||
-                int.parse(match.group(3)!) != modelBytes) {
+                int.parse(match.group(3)!) != expectedBytes) {
               throw StateError('Server returned an incorrect byte range.');
             }
           } else if (response.statusCode != 200 || offset != 0) {
@@ -475,14 +503,14 @@ class _LiveCaptionsState extends State<LiveCaptions> {
           var lastUpdate = DateTime.now().subtract(const Duration(seconds: 1));
           await for (final bytes in response.timeout(const Duration(seconds: 35))) {
             if (_pauseDownload) break;
-            if (received + bytes.length > modelBytes) throw StateError('Unexpected model length.');
+            if (received + bytes.length > expectedBytes) throw StateError('Unexpected model length.');
             await output.writeFrom(bytes);
             received += bytes.length;
             final now = DateTime.now();
             if (mounted && now.difference(lastUpdate).inMilliseconds >= 500) {
               lastUpdate = now;
-              setState(() { _progress = received / modelBytes;
-                _status = 'Downloading: ${(received / 1000000).toStringAsFixed(0)} / 1491 MB'; });
+              setState(() { _progress = received / expectedBytes;
+                _status = 'Downloading: ${(received / 1000000).toStringAsFixed(0)} / ${(expectedBytes / 1000000).toStringAsFixed(0)} MB'; });
             }
           }
           await output.flush();
@@ -494,7 +522,7 @@ class _LiveCaptionsState extends State<LiveCaptions> {
           client.close(force: true);
           _downloadClient = null;
         }
-        if (!_pauseDownload && await partial.exists() && await partial.length() < modelBytes) {
+        if (!_pauseDownload && await partial.exists() && await partial.length() < expectedBytes) {
           if (mounted) setState(() => _status = 'Connection interrupted. Resuming automatically…');
           await Future<void>.delayed(Duration(seconds: 2 * (attempt + 1)));
         }
@@ -503,16 +531,16 @@ class _LiveCaptionsState extends State<LiveCaptions> {
         if (mounted) setState(() => _status = 'Paused. Tap Download / resume to continue.');
         return;
       }
-      if (!await partial.exists() || await partial.length() != modelBytes) {
+      if (!await partial.exists() || await partial.length() != expectedBytes) {
         throw StateError('Download incomplete. Tap Download / resume.');
       }
       if (mounted) setState(() { _progress = 1; _status = 'Verifying SHA-256 checksum…'; });
-      if (!await _verifyModel(partial)) {
+      if (!await verify(partial)) {
         await partial.delete();
         throw StateError('Model checksum mismatch. Download again.');
       }
       await partial.rename(file.path);
-      _modelVerified = true;
+      if (!encoder) _modelVerified = true;
       if (mounted) setState(() => _status = 'Verified model ready. Tap Load model.');
     } catch (e) {
       if (mounted) setState(() => _status = _pauseDownload ? 'Paused. Tap Download / resume.' : 'Download error: $e');
@@ -540,18 +568,23 @@ class _LiveCaptionsState extends State<LiveCaptions> {
       setState(() { _loadingModel = false; _status = 'Tap Download / resume to obtain the verified model first.'; });
       return;
     }
+    final encoderPath = _useOnnx ? await _onnxPath() : null;
+    if (encoderPath != null && !await _verifyEncoder(encoderPath)) {
+      if (mounted) setState(() { _loadingModel = false; _status = 'Download the optional ONNX encoder first.'; });
+      return;
+    }
     try { await _overlay.invokeMethod('keepModelWarm'); } catch (_) {}
     if (!mounted) return;
     final layers = _gpuLayers;
     setState(() => _status = 'Loading model ($layers GPU layers)…');
     try {
-      if (layers > 0) await _loadMarker!.writeAsString('$layers', flush: true);
+      if (layers > 0 || _useOnnx) await _loadMarker!.writeAsString('experimental', flush: true);
       _updates = ReceivePort();
       _worker = await Isolate.spawn(recognitionWorker, _updates!.sendPort, onError: _updates!.sendPort, onExit: _updates!.sendPort);
       _updates!.listen((message) {
         if (message is SendPort) {
           _send = message;
-          _send!.send({'op': 'load', 'path': model.path, 'layers': layers, 'threads': _cpuThreads, 'compact': _compactCache, 'cpuCache': _cpuCache, 'encoderGpu': _encoderGpu, 'outputGpu': _outputGpu, 'flash': _flashAttention});
+          _send!.send({'op': 'load', 'path': model.path, 'layers': layers, 'threads': _cpuThreads, 'compact': _compactCache, 'cpuCache': _cpuCache, 'encoderGpu': _encoderGpu, 'outputGpu': _outputGpu, 'flash': _flashAttention, 'onnxPath': encoderPath?.path ?? ''});
         } else if ((message == null || message is List) && mounted) {
           _micSub?.cancel();
           unawaited(_recorder.stop());
@@ -563,7 +596,7 @@ class _LiveCaptionsState extends State<LiveCaptions> {
           switch (message['type']) {
             case 'ready':
               unawaited(_clearLoadMarker());
-              setState(() { _loadingModel = false; _loaded = true; _status = layers > 0 ? '$layers GPU layers requested. Tap Start listening.' : 'CPU mode ready. Tap Start listening.'; });
+              setState(() { _loadingModel = false; _loaded = true; _status = _useOnnx ? 'Hybrid ONNX encoder + GGUF decoder ready.' : (layers > 0 ? '$layers GPU layers requested. Tap Start listening.' : 'CPU mode ready. Tap Start listening.'); });
               break;
             case 'started':
               setState(() => _status = 'Listening to phone speaker…');
@@ -708,6 +741,8 @@ class _LiveCaptionsState extends State<LiveCaptions> {
           SwitchListTile(title: const Text('Use smaller Q3 model (off = original Q4)', style: TextStyle(color: Colors.white)), value: _useQ3, onChanged: (_loaded || _loadingModel || _downloading || _transferring || _checkingRecovery) ? null : (v) => setState(() { _useQ3 = v; _modelVerified = false; _progress = 0; _status = 'Model changed. Download or load the selected model.'; })),
           DropdownButton<int>(dropdownColor: const Color(0xff243044), value: _gpuLayers, style: const TextStyle(color: Colors.white), items: const [DropdownMenuItem(value: 0, child: Text('CPU only')), DropdownMenuItem(value: 1, child: Text('GPU 1 layer')), DropdownMenuItem(value: 2, child: Text('GPU 2 layers (default)')), DropdownMenuItem(value: 3, child: Text('GPU 3 layers')), DropdownMenuItem(value: 4, child: Text('GPU 4 layers')), DropdownMenuItem(value: 6, child: Text('GPU 6 layers')), DropdownMenuItem(value: 8, child: Text('GPU 8 layers')), DropdownMenuItem(value: 12, child: Text('GPU 12 layers')), DropdownMenuItem(value: 16, child: Text('GPU 16 layers'))], onChanged: (v) { if (v != null) setState(() => _gpuLayers = v); }),
         if (!_loaded && !_loadingModel && _updates == null && !_checkingRecovery) ...[
+          SwitchListTile(title: const Text('Experimental ONNX encoder (extra download)', style: TextStyle(color: Colors.white)), value: _useOnnx, onChanged: (_downloading || _transferring) ? null : (v) => setState(() { _useOnnx = v; if(v) { _gpuLayers=0; _encoderGpu=false; } })),
+          if (_useOnnx) TextButton(onPressed: _downloading ? (_downloadEncoder ? _pause : null) : () => _downloadFile(true), child: Text(_downloading && _downloadEncoder ? 'Pause encoder download' : 'Download optional encoder (${(onnxBytes/1000000).round()} MB)')),
           SwitchListTile(title: const Text('Compact Q8 KV cache', style: TextStyle(color: Colors.white)), value: _compactCache, onChanged: (v) => setState(() => _compactCache = v)),
           SwitchListTile(title: const Text('Output matrix on GPU (experimental)', style: TextStyle(color: Colors.white)), value: _outputGpu, onChanged: (v) => setState(() => _outputGpu = v)),
           SwitchListTile(title: const Text('Flash attention (experimental)', style: TextStyle(color: Colors.white)), value: _flashAttention, onChanged: (v) => setState(() => _flashAttention = v)),

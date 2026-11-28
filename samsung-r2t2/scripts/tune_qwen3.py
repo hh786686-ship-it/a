@@ -31,3 +31,17 @@ edit("crispasr_c_api.cpp", "        const bool raon = qwen3_asr_is_raon_speech(s
 edit("crispasr_c_api.cpp", "            if (mel) {\n                audio_embeds = qwen3_asr_run_encoder", "            lc_q3_ms[0] = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - lc_mark).count();\n            lc_mark = std::chrono::steady_clock::now();\n            if (mel) {\n                audio_embeds = qwen3_asr_run_encoder")
 edit("crispasr_c_api.cpp", "        // ChatML prompt: <|im_start|>system", "        lc_q3_ms[1] = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - lc_mark).count();\n        lc_mark = std::chrono::steady_clock::now();\n        // ChatML prompt: <|im_start|>system")
 edit("crispasr_c_api.cpp", "        // Detokenize, filtering out qwen3's metadata wrapper tokens", "        lc_q3_ms[2] = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - lc_mark).count();\n        // Detokenize, filtering out qwen3's metadata wrapper tokens")
+
+# Optional Android ONNX encoder, with the original GGUF decoder retained.
+if (root / "livechinese_ort.h").exists():
+    p = root / "qwen3_asr.cpp"
+    s = p.read_text()
+    s = '#include "livechinese_ort.h"\n' + s
+    p.write_text(s)
+    edit("qwen3_asr.cpp", "    crisp_audio_context* ca = qwen3_asr_get_audio(ctx);\n    if (ca) {\n        return crisp_audio_encode", """    if (const char* path = std::getenv("LIVECHINESE_ONNX_ENCODER"); path && *path && n_mels == 128) {
+        // Explicitly selected ONNX mode must not silently fall back.
+        return lcort::encode(path, mel_features, T_mel, ctx->n_threads, out_N_total, out_proj_dim);
+    }
+    crisp_audio_context* ca = qwen3_asr_get_audio(ctx);
+    if (ca) {
+        return crisp_audio_encode""")
