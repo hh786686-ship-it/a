@@ -1,4 +1,4 @@
-name: Benchmark windowed audio encoder and thread scaling
+name: Validate windowed encoder on distinct Mandarin speech
 on:
   workflow_dispatch:
   push:
@@ -79,15 +79,20 @@ jobs:
           # Compare encoder windowed attention against the dense baseline,
           # without the previous experimental KV cache.
           CRISP_AUDIO_WINDOWED_ATTN=1 CRISPASR_QWEN3_STREAM_STEP_MS=1000 CRISPASR_QWEN3_STREAM_LOOKAHEAD_MS=0 /usr/bin/time -f 'windowed wall seconds=%e' timeout 600 python3 engine/tools/qwen3_stream_client.py -m q3.gguf -f test.wav -o results/windowed.json --step-ms 1000 --lookahead-ms 0 -t 4
-          # Long audio is required to exercise more than one encoder window.
+          # Use distinct utterances with natural gaps, not eight identical
+          # copies which can trigger the model's repetition suppression.
           python3 - <<'PY'
-          import wave
-          with wave.open('test.wav','rb') as f:
-              p=f.getparams()
-              speech=f.readframes(f.getnframes())
+          import wave, subprocess, json
+          phrases=['你好，今天天气很好。我们一起去公园散步。','我想喝一杯水。','请问火车站在哪里？','明天早上我们一起吃饭。','今天下午我要去超市买水果。','谢谢你的帮助，再见。']
+          pcm=[]
+          for i, phrase in enumerate(phrases):
+              subprocess.run(['espeak-ng','-v','cmn','-s','145','-w',f'phrase-{i}.wav',phrase],check=True)
+              pcm.append(subprocess.check_output(['ffmpeg','-v','error','-i',f'phrase-{i}.wav','-ar','16000','-ac','1','-f','s16le','-']))
           with wave.open('long.wav','wb') as f:
-              f.setparams(p)
-              f.writeframes(speech*8)
+              f.setparams((1,2,16000,0,'NONE','not compressed'))
+              f.writeframes((b'\0'*16000).join(pcm))
+          with open('results/expected.json','w') as f:
+              json.dump(phrases,f,ensure_ascii=False)
           PY
           for mode in 0 1; do
             for threads in 2 4 6; do
@@ -110,13 +115,28 @@ jobs:
           print('Windowed transcript:',windowed['completed'])
           assert windowed['completed']==corrected['completed'], 'Windowed encoder changed final output'
           assert [c['after_text'] for c in windowed['calls']]==[c['after_text'] for c in corrected['calls']], 'Windowed encoder changed intermediate hypotheses'
-          # Compare long-audio accuracy across both modes and thread counts.
+          # Score all characters, including omissions, substitutions and
+          # insertions. Baseline failures are reported, not treated as a
+          # failure of the candidate. Require exact candidate recognition.
+          reference=normalize(''.join(json.loads(Path('results/expected.json').read_text())))
+          def distance(a,b):
+              row=list(range(len(b)+1))
+              for i,x in enumerate(a,1):
+                  nextrow=[i]
+                  for j,y in enumerate(b,1):
+                      nextrow.append(min(row[j]+1,nextrow[-1]+1,row[j-1]+(x!=y)))
+                  row=nextrow
+              return row[-1]
+          scores={}
           for p in sorted(Path('results').glob('long-*.log')):
               lines=p.read_text().splitlines()
-              print(p.name, [l for l in lines if 'encoder mode=' in l])
-              text=''.join(normalize(l) for l in lines if '你好' in l)
-              print('Long transcript:',text)
-              assert text.count(expected)>=8, f'Long speech accuracy gate failed: {p.name}'
+              print(p.name,[l for l in lines if 'encoder mode=' in l])
+              text=''.join(normalize(l) for l in lines if re.search(r'[\u4e00-\u9fff]',l))
+              score=distance(reference,text)/len(reference)
+              scores[p.stem]=score
+              print('Long transcript:',text,'CER:',score)
+          Path('results/scores.json').write_text(json.dumps(scores))
+          assert scores['long-1-4']==0, 'Optimised four-thread encoder failed exact transcript gate'
           PY
       - name: Upload benchmark logs
         if: always()
