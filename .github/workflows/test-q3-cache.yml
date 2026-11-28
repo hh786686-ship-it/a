@@ -1,4 +1,4 @@
-name: Test Q3 Mandarin-conditioned streaming
+name: Verify actual CLI Mandarin streaming path
 on:
   workflow_dispatch:
   push:
@@ -44,6 +44,20 @@ jobs:
           assert s.count(old)==2
           s=s.replace(old,'h.generate(st.audio_accum, utf8_encode(prefix), std::max(64, max_new_tokens))')
           p.write_text(s)
+          # The websocket server uses the CLI adapter, not the C API.
+          p=Path('engine/examples/cli/crispasr_backend_qwen3.cpp')
+          s=p.read_text()
+          old='        hooks_.encode = [this]'
+          assert s.count(old)==1
+          s=s.replace(old,'        cfg_.force_language = U"Chinese";\n        fprintf(stderr, "LC_MANDARIN_STREAM_ACTIVE\\n");\n'+old)
+          old='            if (st_.text.size() > committed_.size())\n                committed_ += st_.text.substr(committed_.size());'
+          assert s.count(old)==1
+          s=s.replace(old,'            committed_ = st_.text;')
+          # Avoid irrevocably committing unstable partial hypotheses.
+          old='            if (r.fixed_text.size() > committed_.size()) {'
+          assert s.count(old)==1
+          s=s.replace(old,'            if (false && r.fixed_text.size() > committed_.size()) {')
+          p.write_text(s)
           # Force Mandarin using exactly the assistant prefill used by the
           # successful non-streaming C API. Set the parser language too.
           p=Path('engine/src/crispasr_c_api.cpp')
@@ -61,7 +75,7 @@ jobs:
           p.write_text(s)
           PY
           cmake --build engine/build --target crispasr-cli -j 2
-          timeout 600 python3 engine/tools/qwen3_stream_client.py -m q3.gguf -f test.wav -o results/corrected.json --step-ms 1000 --lookahead-ms 0 -t 4
+          CRISPASR_QWEN3_STREAM_STEP_MS=1000 CRISPASR_QWEN3_STREAM_LOOKAHEAD_MS=0 timeout 600 python3 engine/tools/qwen3_stream_client.py -m q3.gguf -f test.wav -o results/corrected.json --step-ms 1000 --lookahead-ms 0 -t 4
           python3 - <<'PY'
           import json, re
           from pathlib import Path
@@ -71,6 +85,7 @@ jobs:
           for name in ('stock','corrected'):
               d=json.loads(Path('results/'+name+'.json').read_text())
               print(name, 'calls:',len(d['calls']), 'transcript:',d['completed'])
+          assert 'LC_MANDARIN_STREAM_ACTIVE' in Path('results/corrected.json.server.log').read_text(), 'Patched CLI adapter was not exercised'
           corrected=json.loads(Path('results/corrected.json').read_text())
           assert normalize(corrected['completed'])==expected, 'Corrected streaming failed exact Mandarin transcript gate'
           PY
