@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:ffi' as ffi;
 import 'package:ffi/ffi.dart';
 import 'dart:io';
@@ -26,8 +27,39 @@ const q3Hash = '95f7fb5d4d2d52abbfbb86157a7cbdff0ac58be4c983a3fb40c89fbe0fcf86cb
 // Generated in the release workflow from the exact published encoder.
 const onnxUrl = 'https://github.com/hh786686-ship-it/a/releases/download/samsung-r2t2-a16-v0.27.0/confucius-encoder.onnx';
 const onnxFile = 'confucius-encoder.onnx';
-const onnxBytes = 0; // LC_ONNX_BYTES
-const onnxHash = 'UNBUILT'; // LC_ONNX_HASH
+const onnxBytes = 975387378; // LC_ONNX_BYTES
+const onnxHash = '66cbcd4c854d7acdd3eb9dfd49aa118c9748ab15f5ad39fb2e7ab3473ef31262'; // LC_ONNX_HASH
+
+String acceleratorProbe(List<String> paths) {
+  final lib = ffi.DynamicLibrary.open('libcrispasr.so');
+  final probe = lib.lookupFunction<ffi.Pointer<Utf8> Function(), ffi.Pointer<Utf8> Function()>('livechinese_nnapi_probe');
+  var text = probe().toDartString();
+  if (paths[0].isNotEmpty) {
+    final hybrid = lib.lookupFunction<ffi.Pointer<Utf8> Function(ffi.Pointer<Utf8>, ffi.Pointer<Utf8>), ffi.Pointer<Utf8> Function(ffi.Pointer<Utf8>, ffi.Pointer<Utf8>)>('livechinese_onnx_probe');
+    final a = paths[0].toNativeUtf8(), b = paths[1].toNativeUtf8();
+    try {
+      final raw = hybrid(a,b).toDartString();
+      text += '\n\n' + raw.split('PROFILE=').first;
+      final match = RegExp(r'PROFILE=([^\n]+)').firstMatch(raw);
+      if (match != null) {
+        final file = File(match.group(1)!);
+        try {
+          final events = jsonDecode(file.readAsStringSync()) as List;
+          final counts = <String,int>{};
+          for (final e in events) {
+            if (e is Map && e['cat'] == 'Node' && e['args'] is Map) {
+              final provider = e['args']['provider'];
+              if (provider is String) counts[provider] = (counts[provider] ?? 0) + 1;
+            }
+          }
+          text += '\nProfile node events: $counts';
+          text += counts.keys.any((k)=>k.toLowerCase().contains('nnapi')) ? '\nNNAPI placement observed; specific hardware not proven.' : '\nNo NNAPI node events observed; no accelerator speedup established.';
+        } finally { if(file.existsSync()) file.deleteSync(); }
+      }
+    } finally { calloc.free(a); calloc.free(b); }
+  }
+  return text;
+}
 
 void main() => runApp(const MaterialApp(
   home: LiveCaptions(), debugShowCheckedModeBanner: false,
@@ -363,6 +395,22 @@ class _LiveCaptionsState extends State<LiveCaptions> {
     return digest.toString() == modelHash;
   }
 
+
+  Future<void> _testAccelerators() async {
+    if (_loaded || _loadingModel || _downloading || _transferring || _updates != null) return;
+    setState(() { _transferring = true; _status = 'Testing Android acceleration…'; });
+    try {
+      final file = await _onnxPath();
+      final valid = await _verifyEncoder(file);
+      final dir = await getApplicationSupportDirectory();
+      final paths = [valid ? file.path : '', '${dir.path}/lc-ort-profile'];
+      final report = await Isolate.run(() => acceleratorProbe(paths));
+      if (!mounted) return;
+      setState(() => _status = 'Accelerator diagnostic finished.');
+      await showDialog<void>(context:context,builder:(ctx)=>AlertDialog(title:const Text('Hardware accelerator test'),content:SingleChildScrollView(child:SelectableText(report + (valid ? '' : '\n\nExisting ONNX encoder not found. Dense device probe only.'))),actions:[TextButton(onPressed:()=>Clipboard.setData(ClipboardData(text:report)),child:const Text('Copy result')),TextButton(onPressed:()=>Navigator.pop(ctx),child:const Text('Close'))]));
+    } catch(e) { if(mounted) setState(()=>_status='Accelerator test error: $e'); }
+    finally { if(mounted) setState(()=>_transferring=false); }
+  }
 
   Future<void> _manageModels() async {
     if (_loaded || _loadingModel || _downloading || _transferring || _checkingRecovery || _updates != null) return;
@@ -710,7 +758,7 @@ class _LiveCaptionsState extends State<LiveCaptions> {
     backgroundColor: const Color(0xff111827),
     appBar: AppBar(title: const Text('Live Chinese — R2T2'),
       backgroundColor: const Color(0xff243044), foregroundColor: Colors.white,
-      actions: [IconButton(tooltip: 'Manage downloaded models', icon: const Icon(Icons.storage), onPressed: (_loaded || _loadingModel || _downloading || _transferring || _checkingRecovery || _updates != null) ? null : _manageModels)]),
+      actions: [IconButton(tooltip: 'Test hardware accelerators', icon: const Icon(Icons.memory), onPressed: (_loaded || _loadingModel || _downloading || _transferring || _updates != null) ? null : _testAccelerators), IconButton(tooltip: 'Manage downloaded models', icon: const Icon(Icons.storage), onPressed: (_loaded || _loadingModel || _downloading || _transferring || _checkingRecovery || _updates != null) ? null : _manageModels)]),
     body: SafeArea(child: Padding(
       padding: const EdgeInsets.all(16),
       child: Column(children: [
