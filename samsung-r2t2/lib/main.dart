@@ -33,8 +33,9 @@ const onnxHash = '66cbcd4c854d7acdd3eb9dfd49aa118c9748ab15f5ad39fb2e7ab3473ef312
 String acceleratorProbe(List<String> paths) {
   final lib = ffi.DynamicLibrary.open('libcrispasr.so');
   final probe = lib.lookupFunction<ffi.Pointer<Utf8> Function(ffi.Int32), ffi.Pointer<Utf8> Function(int)>('livechinese_nnapi_probe');
-  var text = probe(paths[0] == 'dense' ? 1 : 0).toDartString();
-  if (paths[0].isNotEmpty && paths[0] != 'dense') {
+  final mode = const {'dense':1,'256':2,'512':3,'1024':4,'2048':5}[paths[0]];
+  var text = probe(mode ?? 0).toDartString();
+  if (paths[0].isNotEmpty && mode == null) {
     final hybrid = lib.lookupFunction<ffi.Pointer<Utf8> Function(ffi.Pointer<Utf8>, ffi.Pointer<Utf8>), ffi.Pointer<Utf8> Function(ffi.Pointer<Utf8>, ffi.Pointer<Utf8>)>('livechinese_onnx_probe');
     final a = paths[0].toNativeUtf8(), b = paths[1].toNativeUtf8();
     try {
@@ -432,7 +433,8 @@ class _LiveCaptionsState extends State<LiveCaptions> {
       content:const Text('Start with device detection. No large model is loaded. The dense test is optional and can trigger vendor driver faults.'),
       actions:[
         TextButton(onPressed:()=>Navigator.pop(ctx,'detect'),child:const Text('Detect devices')),
-        TextButton(onPressed:()=>Navigator.pop(ctx,'dense'),child:const Text('Test small dense layer')),
+        TextButton(onPressed:()=>Navigator.pop(ctx,'dense'),child:const Text('64 × 64')),
+        for(final size in ['256','512','1024','2048']) TextButton(onPressed:()=>Navigator.pop(ctx,size),child:Text('$size × $size')),
         TextButton(onPressed:()=>Navigator.pop(ctx),child:const Text('Cancel')),
       ]));
     if(choice==null || !mounted) return;
@@ -441,7 +443,7 @@ class _LiveCaptionsState extends State<LiveCaptions> {
       final dir=await getApplicationSupportDirectory();
       final marker=File('${dir.path}/accelerator-test-in-progress');
       await marker.writeAsString(choice,flush:true);
-      final report=await runAcceleratorProbe([choice=='dense'?'dense':'','']);
+      final report=await runAcceleratorProbe([choice=='detect'?'':choice,'']);
       await marker.delete();
       if(!mounted)return;
       setState(()=>_status='Accelerator diagnostic finished.');

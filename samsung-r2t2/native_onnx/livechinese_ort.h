@@ -167,13 +167,15 @@ extern "C" __attribute__((visibility("default"))) const char* livechinese_nnapi_
     }
     // A 64x64 constant-weight dense layer, representative of a supported
     // linear operation, not a benchmark of the complete ASR model.
-    constexpr uint32_t N=64;
+    const uint32_t N = mode==2?256:mode==3?512:mode==4?1024:mode==5?2048:64;
+    out<<"FP32 dense "<<N<<" x "<<N<<" batch=1\n";
     uint32_t inDims[]={1,N}, weightDims[]={N,N}, biasDims[]={N};
     ANeuralNetworksOperandType inType{ANEURALNETWORKS_TENSOR_FLOAT32,2,inDims,0,0};
     ANeuralNetworksOperandType wType{ANEURALNETWORKS_TENSOR_FLOAT32,2,weightDims,0,0};
     ANeuralNetworksOperandType bType{ANEURALNETWORKS_TENSOR_FLOAT32,1,biasDims,0,0};
     ANeuralNetworksOperandType actType{ANEURALNETWORKS_INT32,0,nullptr,0,0};
     std::vector<float> weights(N*N,1.0f/N),bias(N,0.0f),input(N,2.0f),output(N,0.0f);
+    for(uint32_t i=0;i<N;i++) for(uint32_t j=0;j<N;j++) weights[i*N+j]=((i+j)%2?0.5f:1.5f)/N;
     int32_t act=ANEURALNETWORKS_FUSED_NONE;
     uint32_t opInputs[]={0,1,2,3},opOutputs[]={4},modelInputs[]={0},modelOutputs[]={4};
     ANeuralNetworksModel* model=nullptr;
@@ -208,21 +210,21 @@ extern "C" __attribute__((visibility("default"))) const char* livechinese_nnapi_
         rc=ANeuralNetworksCompilation_createForDevices_p(model,devices,1,&comp);
         if(!rc)rc=ANeuralNetworksCompilation_finish_p(comp);
         if(rc){if(comp)ANeuralNetworksCompilation_free_p(comp);out<<" compile failed "<<rc<<"\n";continue;}
-        double ms=0;bool correct=true;
+        double ms=0;bool correct=true; int completed=0;
         for(int n=0;n<11;n++){
+            auto t=std::chrono::steady_clock::now();
             ANeuralNetworksExecution* exec=nullptr;
             rc=ANeuralNetworksExecution_create_p(comp,&exec);
             if(!rc)rc=ANeuralNetworksExecution_setInput_p(exec,0,nullptr,input.data(),input.size()*sizeof(float));
             if(!rc)rc=ANeuralNetworksExecution_setOutput_p(exec,0,nullptr,output.data(),output.size()*sizeof(float));
-            auto t=std::chrono::steady_clock::now();
             if(!rc)rc=ANeuralNetworksExecution_compute_p(exec);
-            if(n>0)ms+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-t).count();
             if(exec)ANeuralNetworksExecution_free_p(exec);
             if(rc){correct=false;break;}
+            if(n>0){ms+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-t).count(); ++completed;}
             for(float v:output)if(!std::isfinite(v)||std::abs(v-2.0f)>0.02f)correct=false;
         }
         ANeuralNetworksCompilation_free_p(comp);
-        out<<" explicit-device dense "<<(correct?"PASS":"FAIL")<<" avg "<<ms/10<<" ms rc="<<rc<<"\n";
+        out<<" explicit-device dense "<<(correct?"PASS":"FAIL")<<" avg "<<(completed?ms/completed:0)<<" ms (setup+compute+free, samples="<<completed<<") rc="<<rc<<"\n";
     }
     cleanup();
     out<<"Types: 2 CPU, 3 GPU, 4 accelerator. Dense test only; full ASR placement not proven.";
