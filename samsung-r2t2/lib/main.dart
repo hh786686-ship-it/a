@@ -32,9 +32,9 @@ const onnxHash = '66cbcd4c854d7acdd3eb9dfd49aa118c9748ab15f5ad39fb2e7ab3473ef312
 
 String acceleratorProbe(List<String> paths) {
   final lib = ffi.DynamicLibrary.open('libcrispasr.so');
-  final probe = lib.lookupFunction<ffi.Pointer<Utf8> Function(), ffi.Pointer<Utf8> Function()>('livechinese_nnapi_probe');
-  var text = probe().toDartString();
-  if (paths[0].isNotEmpty) {
+  final probe = lib.lookupFunction<ffi.Pointer<Utf8> Function(ffi.Int32), ffi.Pointer<Utf8> Function(int)>('livechinese_nnapi_probe');
+  var text = probe(paths[0] == 'dense' ? 1 : 0).toDartString();
+  if (paths[0].isNotEmpty && paths[0] != 'dense') {
     final hybrid = lib.lookupFunction<ffi.Pointer<Utf8> Function(ffi.Pointer<Utf8>, ffi.Pointer<Utf8>), ffi.Pointer<Utf8> Function(ffi.Pointer<Utf8>, ffi.Pointer<Utf8>)>('livechinese_onnx_probe');
     final a = paths[0].toNativeUtf8(), b = paths[1].toNativeUtf8();
     try {
@@ -328,9 +328,14 @@ class _LiveCaptionsState extends State<LiveCaptions> {
       final file = await _modelPath();
       _loadMarker = File('${file.parent.path}/gpu-load-in-progress');
       final interrupted = await _loadMarker!.exists();
+      final diagnosticMarker=File('${(await getApplicationSupportDirectory()).path}/accelerator-test-in-progress');
+      final diagnosticInterrupted=await diagnosticMarker.exists();
+      final diagnosticStage=diagnosticInterrupted?await diagnosticMarker.readAsString():'';
+      if(diagnosticInterrupted)await diagnosticMarker.delete();
       if (!mounted) return;
       setState(() {
         _checkingRecovery = false;
+        if(diagnosticInterrupted) _status = 'Previous accelerator diagnostic interrupted at: $diagnosticStage. No hardware result confirmed.';
         if (interrupted) { _gpuLayers = 0; _useOnnx = false; _status = 'Previous experimental load interrupted. CPU selected for safe recovery.'; }
       });
       await _clearLoadMarker();
@@ -422,18 +427,27 @@ class _LiveCaptionsState extends State<LiveCaptions> {
 
   Future<void> _testAccelerators() async {
     if (_loaded || _loadingModel || _downloading || _transferring || _updates != null) return;
-    setState(() { _transferring = true; _status = 'Testing Android acceleration…'; });
+    final choice = await showDialog<String>(context:context,builder:(ctx)=>AlertDialog(
+      title:const Text('Hardware diagnostic'),
+      content:const Text('Start with device detection. No large model is loaded. The dense test is optional and can trigger vendor driver faults.'),
+      actions:[
+        TextButton(onPressed:()=>Navigator.pop(ctx,'detect'),child:const Text('Detect devices')),
+        TextButton(onPressed:()=>Navigator.pop(ctx,'dense'),child:const Text('Test small dense layer')),
+        TextButton(onPressed:()=>Navigator.pop(ctx),child:const Text('Cancel')),
+      ]));
+    if(choice==null || !mounted) return;
+    setState(() { _transferring = true; _status = 'Testing Android acceleration: $choice…'; });
     try {
-      final file = await _onnxPath();
-      final valid = await _verifyEncoder(file);
-      final dir = await getApplicationSupportDirectory();
-      final paths = [valid ? file.path : '', '${dir.path}/lc-ort-profile'];
-      final report = await runAcceleratorProbe(paths);
-      if (!mounted) return;
-      setState(() => _status = 'Accelerator diagnostic finished.');
-      await showDialog<void>(context:context,builder:(ctx)=>AlertDialog(title:const Text('Hardware accelerator test'),content:SingleChildScrollView(child:SelectableText(report + (valid ? '' : '\n\nExisting ONNX encoder not found. Dense device probe only.'))),actions:[TextButton(onPressed:()=>Clipboard.setData(ClipboardData(text:report)),child:const Text('Copy result')),TextButton(onPressed:()=>Navigator.pop(ctx),child:const Text('Close'))]));
-    } catch(e) { if(mounted) setState(()=>_status='Accelerator test error: $e'); }
-    finally { if(mounted) setState(()=>_transferring=false); }
+      final dir=await getApplicationSupportDirectory();
+      final marker=File('${dir.path}/accelerator-test-in-progress');
+      await marker.writeAsString(choice,flush:true);
+      final report=await runAcceleratorProbe([choice=='dense'?'dense':'','']);
+      await marker.delete();
+      if(!mounted)return;
+      setState(()=>_status='Accelerator diagnostic finished.');
+      await showDialog<void>(context:context,builder:(ctx)=>AlertDialog(title:const Text('Hardware accelerator test'),content:SingleChildScrollView(child:SelectableText(report)),actions:[TextButton(onPressed:()=>Clipboard.setData(ClipboardData(text:report)),child:const Text('Copy result')),TextButton(onPressed:()=>Navigator.pop(ctx),child:const Text('Close'))]));
+    } catch(e) { if(mounted)setState(()=>_status='Accelerator test error: $e'); }
+    finally { if(mounted)setState(()=>_transferring=false); }
   }
 
   Future<void> _manageModels() async {

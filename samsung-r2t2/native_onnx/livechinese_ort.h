@@ -120,12 +120,12 @@ extern "C" __attribute__((visibility("default"))) int livechinese_onnx_prepare(c
 #include <cstdint>
 #include <android/NeuralNetworks.h>
 // Explicit device selection: a successful execution cannot silently use NNAPI CPU.
-extern "C" __attribute__((visibility("default"))) const char* livechinese_nnapi_probe(){
+extern "C" __attribute__((visibility("default"))) const char* livechinese_nnapi_probe(int mode){
     static thread_local std::string result;
     std::ostringstream out;
     void* lib=dlopen("libneuralnetworks.so",RTLD_NOW|RTLD_LOCAL);
     if(!lib){result="NNAPI library unavailable";return result.c_str();}
-    struct LibGuard{void* p;~LibGuard(){dlclose(p);}} guard{lib};
+    // Keep system NNAPI library loaded; vendor driver threads may outlive calls.
 #define LC_FN(name) auto name##_p=reinterpret_cast<decltype(&name)>(dlsym(lib,#name)); if(!name##_p){result=std::string("Missing NNAPI API: ")+#name;return result.c_str();}
     LC_FN(ANeuralNetworks_getDeviceCount)
     LC_FN(ANeuralNetworks_getDevice)
@@ -152,9 +152,22 @@ extern "C" __attribute__((visibility("default"))) const char* livechinese_nnapi_
     uint32_t count=0;
     if(ANeuralNetworks_getDeviceCount_p(&count)!=0){result="NNAPI enumeration failed";return result.c_str();}
     out<<"NNAPI devices: "<<count<<"\n";
-    // A 256x256 constant-weight dense layer, representative of a supported
+    if(mode==0){
+        for(uint32_t i=0;i<count;i++){
+            ANeuralNetworksDevice* dev=nullptr;
+            if(ANeuralNetworks_getDevice_p(i,&dev)!=0||!dev)continue;
+            const char* name=nullptr;int32_t type=-1;int64_t level=0;
+            ANeuralNetworksDevice_getName_p(dev,&name);
+            ANeuralNetworksDevice_getType_p(dev,&type);
+            ANeuralNetworksDevice_getFeatureLevel_p(dev,&level);
+            out<<"Device "<<i<<": "<<(name?name:"unnamed")<<" type="<<type<<" feature="<<level<<"\n";
+        }
+        out<<"Types: 2 CPU, 3 GPU, 4 accelerator. Enumeration only; no model loaded.";
+        result=out.str();return result.c_str();
+    }
+    // A 64x64 constant-weight dense layer, representative of a supported
     // linear operation, not a benchmark of the complete ASR model.
-    constexpr uint32_t N=256;
+    constexpr uint32_t N=64;
     uint32_t inDims[]={1,N}, weightDims[]={N,N}, biasDims[]={N};
     ANeuralNetworksOperandType inType{ANEURALNETWORKS_TENSOR_FLOAT32,2,inDims,0,0};
     ANeuralNetworksOperandType wType{ANEURALNETWORKS_TENSOR_FLOAT32,2,weightDims,0,0};
