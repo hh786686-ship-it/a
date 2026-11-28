@@ -54,6 +54,8 @@ void recognitionWorker(SendPort parent) async {
         final layers = message['layers'] as int? ?? 0;
         if (layers > 0) setGpuBackend('vulkan');
         // Native cache environment is configured before the session opens.
+        // Windowed encoder passed the Q3 Mandarin accuracy benchmark.
+        setNativeEnv('CRISP_AUDIO_WINDOWED_ATTN', '1');
         setNativeEnv('CRISPASR_KV_QUANT', message['compact'] == true ? 'q8_0' : 'f16');
         setNativeEnv('CRISPASR_KV_ON_CPU', message['cpuCache'] == true ? '1' : '0');
         setNativeEnv('LIVECHINESE_ENCODER_GPU', message['encoderGpu'] == true ? '1' : '0');

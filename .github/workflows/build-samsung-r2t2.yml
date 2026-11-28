@@ -197,9 +197,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create samsung-r2t2-a16-v0.25.0 \
+          gh release create samsung-r2t2-a16-v0.26.0 \
             build/app/outputs/flutter-apk/app-release.apk#LiveChinese-R2T2-A16.apk \
             --target "$GITHUB_SHA" \
-            --title "Live Chinese R2T2 – Samsung A16 v0.25.0" \
-            --notes "Model storage manager with confirmation and individual or bulk deletion, retaining selected model and overlay settings. Uses previously validated v0.24 Q3 model; no new download if already installed. Android emulator installation checked; physical ARM64 recognition unverified." \
+            --title "Live Chinese R2T2 – Samsung A16 v0.26.0" \
+            --notes "Enables windowed audio encoder. Six synthetic Mandarin sentences passed exact transcript validation on Linux with Q3; Android accuracy and latency remain unverified. Existing Q3 and Q4 files, storage manager and overlay retained. Four CPU threads default. No new model required." \
             --prerelease
