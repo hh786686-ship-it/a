@@ -104,9 +104,11 @@ jobs:
           git clone --depth 1 --branch v0.8.55 --recurse-submodules --shallow-submodules https://github.com/CrispStrobe/CrispASR.git /tmp/crispasr-vulkan
           # Pin Android ORT runtime and C API header to the same version.
           curl -fL --retry 3 https://repo.maven.apache.org/maven2/com/microsoft/onnxruntime/onnxruntime-android/1.22.0/onnxruntime-android-1.22.0.aar -o /tmp/lc-ort.aar
-          unzip -q /tmp/lc-ort.aar 'jni/arm64-v8a/libonnxruntime.so' -d /tmp/lc-ort
+          unzip -q /tmp/lc-ort.aar 'jni/arm64-v8a/libonnxruntime.so' 'headers/*' -d /tmp/lc-ort
           mkdir -p /tmp/lc-ort-headers
-          curl -fL --retry 3 https://raw.githubusercontent.com/microsoft/onnxruntime/v1.22.0/include/onnxruntime/core/session/onnxruntime_c_api.h -o /tmp/lc-ort-headers/onnxruntime_c_api.h
+          cp -a /tmp/lc-ort/headers/. /tmp/lc-ort-headers/
+          test -s /tmp/lc-ort-headers/onnxruntime_c_api.h
+          grep -E '^#define ORT_API_VERSION +22' /tmp/lc-ort-headers/onnxruntime_c_api.h
           cp native_onnx/livechinese_ort.h /tmp/crispasr-vulkan/src/
           python3 scripts/tune_qwen3.py /tmp/crispasr-vulkan
           spirv_config="$(dpkg -L spirv-headers | grep -iE '/spirv-headers(config|-config)[.]cmake' | head -1)"
