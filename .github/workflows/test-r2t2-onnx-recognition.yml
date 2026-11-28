@@ -71,8 +71,14 @@ jobs:
           def load(name):
               return ort.InferenceSession(str(model/name),opt,providers=['CPUExecutionProvider'])
           tok=AutoTokenizer.from_pretrained(str(model),trust_remote_code=True)
-          shape=json.loads((model/'config.json').read_text())['embed_tokens_shape']
-          embed=np.memmap(model/'embed_tokens.bin',dtype=np.float32,mode='r',shape=tuple(shape))
+          config=json.loads((model/'config.json').read_text())
+          decoder=config['decoder']
+          shape=(int(decoder['vocab_size']),int(decoder['hidden_size']))
+          embedding_path=model/'embed_tokens.bin'
+          assert embedding_path.stat().st_size==shape[0]*shape[1]*4, f'Embedding size mismatch: {embedding_path.stat().st_size} vs {shape}'
+          assert int(config['encoder']['output_dim'])==shape[1], 'Encoder/decoder hidden dimension mismatch'
+          print('Validated embedding shape:',shape,flush=True)
+          embed=np.memmap(embedding_path,dtype=np.float32,mode='r',shape=shape)
           phrases=['你好，今天天气很好。我们一起去公园散步。','我想喝一杯水。','请问火车站在哪里？','明天早上我们一起吃饭。','今天下午我要去超市买水果。','谢谢你的帮助，再见。']
           fixtures=[]
           for i,phrase in enumerate(phrases):
