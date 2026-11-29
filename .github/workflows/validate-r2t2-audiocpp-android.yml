@@ -63,7 +63,7 @@ jobs:
           readelf -h /tmp/alternative-arm64/libaudiocpp.so | grep AArch64
           readelf -d /tmp/alternative-arm64/libaudiocpp.so
           readelf -d /tmp/alternative-arm64/libaudiocpp.so | grep -F '[libaudiocpp.so]'
-          readelf --dyn-syms --wide /tmp/alternative-arm64/libaudiocpp.so | grep -E 'audiocpp_(model_load|stream_start|stream_push|stream_next_event|stream_finish)$'
+          readelf --dyn-syms --wide /tmp/alternative-arm64/libaudiocpp.so | grep -E 'audiocpp_(model_load|stream_start|stream_push|stream_next_event|stream_finish)(@@[^ ]+)?$'
       - uses: actions/upload-artifact@v4
         with:
           name: alternative-r2t2-android-${{ matrix.backend }}

@@ -207,7 +207,10 @@ void recognitionWorker(SendPort parent) async {
             parent.send({'type':'processed','run':run,'bytes':data.length,'ms':watch.elapsedMilliseconds,'speech':false});
             continue;
           }
+          if (streamSamples == 0) streamGain = math.min(8.0, math.min(0.06 / math.sqrt(math.max(mean, 1e-10)), 0.95 / math.max(peak, 0.000001)));
+          if (streamGain > 1.0) for (var i=0;i<n;i++) { pcm[i] = (pcm[i]*streamGain).clamp(-1.0,1.0).toDouble(); }
           streamText=alternative!.feed(pcm); streamSamples+=n;
+          if(alternative is LlamaR2T2) parent.send({'type':'timing','run':run,'text':(alternative as LlamaR2T2).timing()});
           if (streamSamples >= 128000 || (!speech && streamSamples >= 16000)) {
             committedText+=alternative!.finish(); alternative!.start(); streamSamples=0; streamText='';
           }

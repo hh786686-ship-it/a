@@ -158,6 +158,10 @@ class LlamaR2T2 implements CaptionEngine {
       return _read(lib.lookupFunction<S Function(H,f.Pointer<f.Float>,f.Int32),S Function(H,f.Pointer<f.Float>,int)>('lc_llama_feed')(_handle,p,pcm.length));
     } finally { calloc.free(p); }
   }
+  String timing(){
+    final t=lib.lookupFunction<f.Double Function(H,f.Int32),double Function(H,int)>('lc_llama_timing');
+    return 'Encoder ${t(_handle,0).round()}ms · prefill ${t(_handle,1).round()}ms · generation ${t(_handle,2).round()}ms';
+  }
   @override
   String finish()=>_read(lib.lookupFunction<S Function(H),S Function(H)>('lc_llama_finish')(_handle));
   @override

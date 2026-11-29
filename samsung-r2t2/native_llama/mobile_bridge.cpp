@@ -1,5 +1,7 @@
 #include "llama.h"
 #include <algorithm>
+#include <future>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -27,6 +29,9 @@ struct Engine {
     int dim=0,nv=0,pos=0;
     bool started=false;
     int projection=0;
+    bool parallel_head=false, ended=false;
+    int last_samples=-1;
+    double encoder_ms=0,prefill_ms=0,generate_ms=0;
     std::vector<float> pcm,old_emb;
     std::vector<llama_token> head,tail,previous;
     std::string current,published;
@@ -84,14 +89,31 @@ struct Engine {
         }
     }
     void reset(){
-        llama_memory_clear(llama_get_memory(ctx),false);
-        pos=0;pcm.clear();old_emb.clear();previous.clear();current.clear();published.clear();started=true;
+        // The system prompt is invariant across utterances. Keep its exact KV rows.
+        if(pos>=int(head.size()) && llama_memory_seq_rm(llama_get_memory(ctx),0,int(head.size()),-1))pos=int(head.size());
+        else {llama_memory_clear(llama_get_memory(ctx),false);pos=0;}
+        pcm.clear();old_emb.clear();previous.clear();current.clear();published.clear();started=true;ended=false;last_samples=-1;
     }
     void recognize(bool final){
         if(pcm.empty())return;
+        if(final && ended && last_samples==int(pcm.size())) {
+            if(current.rfind(published,0)==0)published=current;
+            return;
+        }
+        using Clock=std::chrono::steady_clock;
+        auto ms=[](auto t){return std::chrono::duration<double,std::milli>(Clock::now()-t).count();};
         const auto projection_before=lc_projection_calls();
         int frames=0,ed=0;
-        std::unique_ptr<float,decltype(&std::free)> e(encode(audio,pcm.data(),int(pcm.size()),&frames,&ed),std::free);
+        auto encode_job=[&](){auto t=Clock::now();auto*p=encode(audio,pcm.data(),int(pcm.size()),&frames,&ed);encoder_ms=ms(t);return p;};
+        std::unique_ptr<float,decltype(&std::free)> e(nullptr,std::free);
+        prefill_ms=0;
+        if(pos==0 && parallel_head){
+            auto job=std::async(std::launch::async,encode_job);
+            auto t=Clock::now();
+            try {batch(head.data(),nullptr,int(head.size()),false);} catch (...) {std::free(job.get());throw;}
+            prefill_ms=ms(t);e.reset(job.get());
+        }else e.reset(encode_job());
+        auto prefill_start=Clock::now();
         if(!e||frames<=0||ed!=dim)throw std::runtime_error("audio encoder failed");
         int keep=0;
         while(keep<frames&&size_t(keep+1)*dim<=old_emb.size()&&
@@ -110,16 +132,20 @@ struct Engine {
         if(ids.size()>2)ids.resize(ids.size()-2);else ids.clear();
         suffix.insert(suffix.end(),ids.begin(),ids.end());
         batch(suffix.data(),nullptr,int(suffix.size()),true);
+        prefill_ms+=ms(prefill_start);
+        auto generation_start=Clock::now();
+        ended=false;
         for(int i=0;i<32;i++){
             const float* lg=llama_get_logits_ith(ctx,-1);
             if(!lg)throw std::runtime_error("missing decoder logits");
             auto id=llama_token(std::max_element(lg,lg+nv)-lg);
-            if(llama_vocab_is_eog(vocab,id))break;
+            if(llama_vocab_is_eog(vocab,id)){ended=true;break;}
             auto part=piece(id);
-            if(part=="<|im_end|>"||part=="<|endoftext|>"||part.find('|')!=std::string::npos)break;
+            if(part=="<|im_end|>"||part=="<|endoftext|>"||part.find('|')!=std::string::npos){ended=true;break;}
             ids.push_back(id);batch(&id,nullptr,1,true);
         }
         if(projection && lc_projection_calls()==projection_before)throw std::runtime_error("Selected projection backend did not execute");
+        generate_ms=ms(generation_start);last_samples=int(pcm.size());
         previous=ids;current=decode_text(ids);
         if(final){if(current.rfind(published,0)==0)published=current;return;}
         if(ids.size()>2)ids.resize(ids.size()-2);else ids.clear();
@@ -138,7 +164,9 @@ LC_EXPORT void* lc_llama_open(const char* path,int threads,int gpu_layers){
         e->free_audio=reinterpret_cast<FreeAudio>(dlsym(e->lib,"lc_audio_free"));
         if(!open||!e->encode||!e->free_audio)throw std::runtime_error("Crisp audio API unavailable");
         setenv("CRISP_AUDIO_WINDOWED_ATTN","1",1);
-        e->audio=open(path,threads);if(!e->audio)throw std::runtime_error("Q3 audio open failed");
+        setenv("LIVECHINESE_ACOUSTIC_CACHE","1",1);
+        e->parallel_head=gpu_layers==0 && threads>=4;
+        e->audio=open(path,e->parallel_head?threads/2:threads);if(!e->audio)throw std::runtime_error("Q3 audio open failed");
         llama_backend_init();
         if(gpu_layers<0){
             e->projection=-gpu_layers;
@@ -148,7 +176,7 @@ LC_EXPORT void* lc_llama_open(const char* path,int threads,int gpu_layers){
         auto mp=llama_model_default_params();mp.n_gpu_layers=gpu_layers;
         e->model=llama_model_load_from_file(path,mp);
         if(!e->model)throw std::runtime_error("Q3 decoder open failed");
-        auto cp=llama_context_default_params();cp.n_ctx=1024;cp.n_batch=128;cp.n_threads=threads;cp.n_threads_batch=threads;
+        auto cp=llama_context_default_params();cp.n_ctx=1024;cp.n_batch=128;cp.n_threads=e->parallel_head?threads-threads/2:threads;cp.n_threads_batch=cp.n_threads;
         e->ctx=llama_init_from_model(e->model,cp);if(!e->ctx)throw std::runtime_error("decoder context allocation failed");
         e->vocab=llama_model_get_vocab(e->model);e->dim=llama_model_n_embd(e->model);e->nv=llama_vocab_n_tokens(e->vocab);
         e->head=e->tokens("<|im_start|>system\n<|im_end|>\n<|im_start|>user\n<|audio_start|>");
@@ -172,3 +200,5 @@ LC_EXPORT const char* lc_llama_finish(void*p){
 }
 LC_EXPORT void lc_llama_close(void*p){delete static_cast<Engine*>(p);}
 LC_EXPORT unsigned long lc_llama_projection_calls(){return lc_projection_calls();}
+
+LC_EXPORT double lc_llama_timing(void*p,int stage){auto&e=*static_cast<Engine*>(p);return stage==0?e.encoder_ms:stage==1?e.prefill_ms:e.generate_ms;}

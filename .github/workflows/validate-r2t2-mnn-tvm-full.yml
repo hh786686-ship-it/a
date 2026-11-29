@@ -27,7 +27,14 @@ jobs:
       - name: Prepare original checkpoint and reference audio
         run: |
           if [[ "$R2T2_DECODER_BACKEND" == mnn ]]; then
-            pip install 'numpy<2' gguf onnx onnxruntime tokenizers MNN
+            pip install 'numpy<2' gguf onnx onnxruntime tokenizers MNN patchelf
+            # Remove the wheel's obsolete executable-stack request, not the OS protection.
+            python3 - <<'PY'
+          import pathlib,sysconfig,subprocess
+          for p in pathlib.Path(sysconfig.get_paths()['platlib']).glob('_mnncengine*.so'):
+              subprocess.run(['patchelf','--clear-execstack',str(p)],check=True)
+          PY
+            python3 -c 'import MNN.expr'
           else
             pip install numpy gguf onnx onnxruntime tokenizers 'apache-tvm==0.27.0.post1'
           fi

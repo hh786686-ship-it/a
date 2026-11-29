@@ -101,8 +101,10 @@ extern "C" int lc_projection_run(const ggml_tensor*w,const ggml_tensor*x,ggml_te
     try{
         if(!failure.empty())throw std::runtime_error(failure);
         const int k=int(w->ne[0]),n=int(w->ne[1]),m=int(x->ne[1]);
-        const int tile=128;
-        std::vector<float> weights(size_t(tile)*k),output(size_t(m)*tile);
+        // Amortize runtime calls while bounding temporary FP32 expansion to 8 MiB.
+        const int tile=std::max(128,std::min(2048,int((8*1024*1024)/std::max(4,k*4))));
+        static thread_local std::vector<float> weights,output;
+        weights.resize(size_t(tile)*k);output.resize(size_t(m)*tile);
         auto traits=ggml_get_type_traits(w->type);
         auto src=static_cast<const float*>(x->data);
         auto dst=static_cast<float*>(y->data);
