@@ -2,6 +2,7 @@ import 'dart:async';
 import 'alternative_r2t2.dart';
 import 'backend_calibration.dart';
 import 'dart:convert';
+import 'dart:collection';
 import 'dart:ffi' as ffi;
 import 'package:ffi/ffi.dart';
 import 'dart:io';
@@ -267,14 +268,14 @@ void recognitionWorker(SendPort parent) async {
         if(alt=='auto-validated'){
           final chosen=await chooseValidatedBackend(message,parent);
           alternative=chosen.engine;
-          parent.send({'type':'ready','kind':1,'nnapi':false,'backend':chosen.description});
+          parent.send({'type':'ready','kind':1,'nnapi':false,'backend':chosen.description,'fastCadence':chosen.engine is LlamaR2T2&&(chosen.engine as LlamaR2T2).asynchronous});
           continue;
         }
         if (alt.isNotEmpty) {
           alternative=alt.startsWith('llama-')
               ? LlamaR2T2.open(message['path'] as String,message['threads'] as int? ?? 4, const {'llama-vulkan':4,'llama-parallel':1000,'llama-pipeline':1001,'llama-sdot':1002,'llama-auto':1003,'llama-sampler':1004,'llama-fused':1005,'llama-mel':1006,'llama-combined':1007,'llama-packed':1008,'llama-q3-vulkan':1009,'llama-fused-stream':1010,'llama-repacked-stream':1011,'llama-fused-repacked':1012,'llama-vulkan-stream':1013,'llama-sdot-stream':1014,'llama-speculative-stream':1015,'llama-resident-stream':1016,'llama-projection-auto':1017,'llama-full-gpu':1018,'llama-fixed-cpu':1019,'llama-fixed-gpu':1020,'llama-native-ops':1021,'llama-verified-prefix':1022,'llama-onnx':-1,'llama-mnn':-2,'llama-tvm':-3}[alt] ?? 0)
               : AlternativeR2T2.open(message['alternativePath'] as String,alt,message['threads'] as int? ?? 4);
-          parent.send({'type':'ready','kind':1,'nnapi':false});
+          parent.send({'type':'ready','kind':1,'nnapi':false,'fastCadence':alternative is LlamaR2T2&&(alternative as LlamaR2T2).asynchronous});
           continue;
         }
         final layers = message['layers'] as int? ?? 0;
@@ -330,7 +331,8 @@ void recognitionWorker(SendPort parent) async {
       final run = message['run'] as int;
       if (run != activeRun || (session == null && alternative == null)) continue;
       try {
-        final data = message['pcm'] as Uint8List;
+        final payload=message['pcm'];
+        final data=payload is TransferableTypedData?payload.materialize().asUint8List():payload as Uint8List;
         final n = data.length ~/ 2;
         if (n == 0) continue;
         final pcm = Float32List(n);
@@ -406,8 +408,17 @@ void recognitionWorker(SendPort parent) async {
       }
     } else if (message is Map && message['op'] == 'stop') {
       final run = message['run'] as int;
-      if (run == activeRun) closeStream();
-      parent.send({'type': 'stopped', 'run': run});
+      if(run==activeRun){
+        try{
+          if(streamSamples>0){
+            if(alternative!=null)streamText=alternative!.finish();
+            else if(nativeStream!=null){final end=nativeStream!.flush();if(end!=null)streamText=end.text;}
+            parent.send({'type':'cumulativeCaption','run':run,'text':committedText+streamText});
+          }
+        }catch(e){parent.send({'type':'error','run':run,'message':'Final flush: $e'});}
+        closeStream();
+      }
+      parent.send({'type':'stopped','run':run});
     } else if (message == 'shutdown') {
       closeStream();
       try { session?.close(); alternative?.close(); } catch (_) {}
@@ -541,7 +552,23 @@ class _LiveCaptionsState extends State<LiveCaptions> {
   bool _transferring = false;
   int _audioBytes = 0, _processedBytes = 0, _decodeMs = 0, _skippedBytes = 0;
   double _micLevel = 0;
-  final BytesBuilder _pendingAudio = BytesBuilder(copy: true);
+  final Queue<Uint8List> _pendingAudio = Queue<Uint8List>();
+  int _queuedBytes=0, _queueOffset=0;
+  bool _fastCadence=false,_draining=false;
+  Completer<void>? _drained;
+  void _clearAudio(){_pendingAudio.clear();_queuedBytes=0;_queueOffset=0;}
+  Uint8List _takeAudio(int count){
+    final out=Uint8List(count);
+    var offset=0;
+    while(offset<count){
+      final first=_pendingAudio.first;
+      final take=math.min(count-offset,first.length-_queueOffset);
+      out.setRange(offset,offset+take,first,_queueOffset);
+      offset+=take;_queueOffset+=take;_queuedBytes-=take;
+      if(_queueOffset==first.length){_pendingAudio.removeFirst();_queueOffset=0;}
+    }
+    return out;
+  }
   bool _inFlight = false;
   String _decodePhase = 'Idle';
   DateTime? _decodeStart;
@@ -576,15 +603,19 @@ class _LiveCaptionsState extends State<LiveCaptions> {
   }
 
   void _pumpAudio() {
-    if (!_listening || _inFlight || _pendingAudio.length < 25600) return;
-    final queued = _pendingAudio.takeBytes();
-    // Coalesce backlog into a single contiguous decode rather than replaying stale 800ms jobs.
-    final count = math.min(queued.length ~/ 2 * 2, 64000);
-    _inFlight = true;
-    _decodeStart = DateTime.now();
-    _decodePhase = 'Queued for worker';
-    _send?.send({'op': 'audio', 'run': _run, 'pcm': Uint8List.sublistView(queued, 0, count)});
-    if (queued.length > count) _pendingAudio.add(Uint8List.sublistView(queued, count));
+    if (!_listening || _inFlight) return;
+    final threshold=_draining?2:(_fastCadence?12800:25600);
+    if(_queuedBytes<threshold){
+      if(_draining&&!(_drained?.isCompleted??true))_drained!.complete();
+      return;
+    }
+    // Send ordered chunks and leave the remainder in the queue without copying it.
+    final count=math.min(_queuedBytes~/2*2,_fastCadence?25600:64000);
+    final pcm=_takeAudio(count);
+    _inFlight=true;
+    _decodeStart=DateTime.now();
+    _decodePhase='Queued for worker';
+    _send?.send({'op':'audio','run':_run,'pcm':TransferableTypedData.fromList([pcm])});
   }
 
   @override
@@ -929,8 +960,12 @@ class _LiveCaptionsState extends State<LiveCaptions> {
           if (run is int && run != _run) return;
           switch (message['type']) {
             case 'ready':
+              _fastCadence=message['fastCadence']==true;
               unawaited(_clearLoadMarker());
               setState(() { _loadingModel = false; _loaded = true; _status = message['kind']==1 ? 'Alternative ${message['backend'] ?? _alternative} ready. Tap Start listening.' : _useOnnx ? (message['nnapi'] == true ? 'NNAPI provider enabled + CPU decoder. Actual hardware placement unverified.' : 'ONNX CPU encoder + GGUF decoder ready.') : (layers > 0 ? '$layers GPU layers requested. Tap Start listening.' : 'CPU mode ready. Tap Start listening.'); });
+              break;
+            case 'stopped':
+              if(mounted)setState((){_listening=false;_status='Stopped';});
               break;
             case 'started':
               setState(() => _status = 'Listening to phone speaker…');
@@ -938,6 +973,7 @@ class _LiveCaptionsState extends State<LiveCaptions> {
             case 'error':
               if (!_loaded) { _updates?.close(); _updates = null; _worker?.kill(); _worker = null; _send = null; _loadingModel = false; _gpuLayers = 0; unawaited(_clearLoadMarker()); }
               _inFlight = false;
+              if(_draining&&!(_drained?.isCompleted??true))_drained!.completeError(StateError('Recognition failed while draining'));
               setState(() => _status = 'Recognition error: ${message['message']}');
               break;
             case 'phase':
@@ -984,8 +1020,13 @@ class _LiveCaptionsState extends State<LiveCaptions> {
         _micSub = null;
         await _recorder.stop();
         try { await _overlay.invokeMethod('stopMicService'); } catch (_) {}
-        _send?.send({'op': 'stop', 'run': _run});
-        if (mounted) setState(() { _listening = false; _status = 'Stopped'; });
+        _draining=true;_drained=Completer<void>();
+        if(mounted)setState(()=>_status='Finishing queued speech…');
+        _pumpAudio();
+        try{await _drained!.future.timeout(const Duration(seconds:90));}
+        catch(_){if(mounted)setState(()=>_status='Timed out finishing queued audio; some audio was not processed.');}
+        _draining=false;
+        _send?.send({'op':'stop','run':_run});
         // Keep the overlay visible to preserve the last subtitles.
         return;
       }
@@ -1001,7 +1042,7 @@ class _LiveCaptionsState extends State<LiveCaptions> {
       final nextRun = ++_run;
       _captions.reset();
       _speechBytes = 0; _silentBytes = 0; _nativeTiming = 'No decoded speech yet'; _audioBytes = 0; _processedBytes = 0; _decodeMs = 0; _skippedBytes = 0; _micLevel = 0;
-      _pendingAudio.clear(); _inFlight = false; _decodeStart = null; _decodePhase = 'Idle';
+      _clearAudio(); _draining=false; _inFlight = false; _decodeStart = null; _decodePhase = 'Idle';
       unawaited(_syncOverlay());
       _send!.send({'op': 'start', 'run': nextRun});
       final audio = await _recorder.startStream(const RecordConfig(
@@ -1019,13 +1060,13 @@ class _LiveCaptionsState extends State<LiveCaptions> {
           for (var i = 0; i + 1 < bytes.length; i += 2) { final v = pcm.getInt16(i, Endian.little) / 32768.0; sum += v * v; }
           setState(() => _micLevel = math.sqrt(sum / (bytes.length ~/ 2)));
         }
-        _pendingAudio.add(bytes);
-        if (_pendingAudio.length > 32000 * 3) {
-          final queued = _pendingAudio.takeBytes();
-          final excess = queued.length - 32000 * 3;
-          _skippedBytes += excess;
-          _pendingAudio.add(Uint8List.sublistView(queued, excess));
-          if (mounted) setState(() => _status = 'Recognition cannot keep up; 3-second queue exceeded, older audio skipped.');
+        if(bytes.isNotEmpty){_pendingAudio.addLast(Uint8List.fromList(bytes));_queuedBytes+=bytes.length;}
+        if(_queuedBytes>32000*3&&mounted){
+          setState(()=>_status='Recognition is behind live audio; speech is queued, not discarded.');
+        }
+        if(_queuedBytes>32000*60&&!_busy){
+          // Bound memory use. Stop capturing new audio and drain what was received.
+          unawaited(_toggleMic());
         }
         _pumpAudio();
       }, onError: (Object e) { if (mounted) setState(() => _status = 'Microphone stream error: $e'); });
@@ -1093,7 +1134,7 @@ class _LiveCaptionsState extends State<LiveCaptions> {
         if (_listening) ...[
           LinearProgressIndicator(value: (_micLevel * 8).clamp(0.0, 1.0).toDouble()),
           Text('$_nativeTiming · speech ${(_speechBytes / 32000).toStringAsFixed(1)}s · silence ${(_silentBytes / 32000).toStringAsFixed(1)}s', style: const TextStyle(color: Colors.white70, fontSize: 12)),
-          Text('Inference: $_decodePhase · ${_decodeStart == null ? 0 : DateTime.now().difference(_decodeStart!).inSeconds}s running · queue ${(_pendingAudio.length / 32000).toStringAsFixed(1)}s', style: const TextStyle(color: Colors.white, fontSize: 13)),
+          Text('Inference: $_decodePhase · ${_decodeStart == null ? 0 : DateTime.now().difference(_decodeStart!).inSeconds}s running · queue ${(_queuedBytes / 32000).toStringAsFixed(1)}s', style: const TextStyle(color: Colors.white, fontSize: 13)),
           Text('Mic ${(20 * math.log(math.max(_micLevel, 0.00001)) / math.ln10).toStringAsFixed(0)} dBFS · received ${(_audioBytes / 32000).toStringAsFixed(1)}s · processed ${(_processedBytes / 32000).toStringAsFixed(1)}s · last decode ${_decodeMs}ms · skipped ${(_skippedBytes / 32000).toStringAsFixed(1)}s', style: const TextStyle(color: Colors.white70, fontSize: 12)),
         ],
         if (_downloading) LinearProgressIndicator(
