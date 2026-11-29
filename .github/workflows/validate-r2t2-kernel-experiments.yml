@@ -10,6 +10,7 @@ on:
       - 'samsung-r2t2/native_llama/test_q3_vulkan.cpp'
       - 'samsung-r2t2/native_llama/packed_q3.h'
       - 'samsung-r2t2/scripts/patch_incremental_mel.py'
+      - 'samsung-r2t2/scripts/patch_acoustic_graph_cache.py'
       - '.github/workflows/validate-r2t2-kernel-experiments.yml'
 permissions:
   contents: read
@@ -33,5 +34,6 @@ jobs:
       - run: |
           git clone --depth 1 --branch v0.8.55 --recurse-submodules --shallow-submodules https://github.com/CrispStrobe/CrispASR.git /tmp/crisp
           python3 samsung-r2t2/scripts/patch_incremental_mel.py /tmp/crisp
+          python3 samsung-r2t2/scripts/patch_acoustic_graph_cache.py /tmp/crisp
           cmake -S /tmp/crisp -B /tmp/crisp/build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCRISPASR_BUILD_TESTS=OFF -DCRISPASR_BUILD_EXAMPLES=OFF -DCRISPASR_BUILD_SERVER=OFF -DGGML_VULKAN=OFF
           cmake --build /tmp/crisp/build --target crisp_audio -j 2

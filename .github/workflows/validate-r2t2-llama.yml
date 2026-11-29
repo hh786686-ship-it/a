@@ -8,6 +8,7 @@ on:
       - 'samsung-r2t2/scripts/repack_q3_llama.py'
       - 'samsung-r2t2/scripts/patch_llama_direct_q3.py'
       - 'samsung-r2t2/scripts/patch_llama_fusion.py'
+      - 'samsung-r2t2/scripts/benchmark_natural_mandarin.py'
       - 'samsung-r2t2/native_llama/**'
 permissions:
   contents: read
@@ -43,11 +44,14 @@ jobs:
           git clone --depth 1 --branch v0.8.55 --recurse-submodules --shallow-submodules https://github.com/CrispStrobe/CrispASR.git /tmp/crisp
           cp samsung-r2t2/native_llama/encoder.cpp /tmp/crisp/lc_encoder.cpp
           printf '\nadd_executable(lc_encoder lc_encoder.cpp)\ntarget_link_libraries(lc_encoder PRIVATE crisp_audio)\n' >> /tmp/crisp/CMakeLists.txt
-          cmake -S /tmp/crisp -B /tmp/crisp/build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DCRISPASR_BUILD_TESTS=OFF -DCRISPASR_BUILD_EXAMPLES=OFF -DCRISPASR_BUILD_SERVER=OFF -DGGML_VULKAN=OFF -DGGML_CUDA=OFF
-          cmake --build /tmp/crisp/build --target lc_encoder -j 2
+          cmake -S /tmp/crisp -B /tmp/crisp/build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DCRISPASR_BUILD_TESTS=OFF -DCRISPASR_BUILD_EXAMPLES=ON -DCRISPASR_BUILD_SERVER=OFF -DGGML_VULKAN=OFF -DGGML_CUDA=OFF
+          cmake --build /tmp/crisp/build --target lc_encoder crispasr-cli -j 2
           encoder=$(find /tmp/crisp/build -type f -name lc_encoder -perm -u+x | head -1)
           test -n "$encoder"
           cp "$encoder" /tmp/encoder
+          baseline=$(find /tmp/crisp/build -type f \( -name crispasr -o -name crispasr-cli \) -perm -u+x | head -1)
+          test -n "$baseline"
+          cp "$baseline" /tmp/crisp-baseline
       - name: Real Mandarin audio through original Q3 encoder and llama decoder
         run: |
           espeak-ng -v cmn -w /tmp/mandarin.wav '你好，今天天气很好。'
@@ -65,3 +69,7 @@ jobs:
       - name: Measure fused QKV and gate/up on same checkpoint and audio
         run: |
           python3 samsung-r2t2/scripts/benchmark_q3_transcript.py --engine llama-fused --pcm /tmp/mandarin.pcm --transcript /tmp/fused.txt -- env LIVECHINESE_Q3_FUSED=1 LD_LIBRARY_PATH=/tmp/llama/build/bin /tmp/hybrid-decoder /tmp/original.gguf /tmp/embeddings.bin /tmp/fused.txt
+      - name: Gate alternate decoders on six recorded Mandarin clips from three speakers
+        run: |
+          export LD_LIBRARY_PATH=/tmp/llama/build/bin
+          python3 samsung-r2t2/scripts/benchmark_natural_mandarin.py --model /tmp/original.gguf --encoder /tmp/encoder --decoder /tmp/hybrid-decoder --baseline /tmp/crisp-baseline
