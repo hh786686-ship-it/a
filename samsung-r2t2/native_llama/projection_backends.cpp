@@ -12,6 +12,7 @@
 #include <dlfcn.h>
 #include <memory>
 #include <mutex>
+#include <array>
 #include <chrono>
 #include <limits>
 #include <unordered_map>
@@ -72,6 +73,11 @@ struct OrtProjection {
 std::unique_ptr<OrtProjection> ort;
 std::unique_ptr<lc_vk::Runtime> gpu;
 unsigned gpu_single_wg=64,gpu_batch_wg=64;
+struct Placement {int trials=0;bool valid=true,use_gpu=false;double cpu_ms=0,gpu_ms=0;};
+std::unordered_map<const void*,std::array<Placement,17>> placement;
+std::atomic<int> placement_choice{0};
+std::chrono::steady_clock::time_point placement_start;
+std::vector<float> placement_scratch;
 std::atomic<bool> gpu_succeeded{false};
 using Repacked=std::vector<lc_q3::RepackedBlock>;
 std::mutex repack_mutex;
@@ -108,12 +114,45 @@ void multiply(const float*a,const float*b,float*c,int m,int n,int k){
 }
 }
 extern "C" int lc_projection_active(){return selected!=0;}
-extern "C" int lc_projection_q3_only(){return selected>=4&&selected<=6;}
+extern "C" int lc_projection_q3_only(){return selected>=4&&selected<=7;}
 extern "C" const char* lc_projection_error(){return failure.c_str();}
 extern "C" unsigned long lc_projection_calls(){return calls.load();}
 extern "C" unsigned long lc_projection_packed_calls(){return packed_calls.load();}
 extern "C" unsigned long lc_projection_runtime_calls(){return runtime_calls.load();}
-extern "C" int lc_projection_gpu_active(){return selected==5;}
+extern "C" int lc_projection_gpu_active(){return selected==5||selected==7;}
+extern "C" int lc_projection_adaptive(){return selected==7;}
+extern "C" void lc_projection_plan_begin(const ggml_tensor*w,const ggml_tensor*x){
+    placement_choice.store(0);
+    if(!gpu||x->ne[1]<1||x->ne[1]>16)return;
+    try{
+        auto&p=placement[w->data][x->ne[1]];
+        if(!p.valid)return;
+        if(p.trials>=2){placement_choice.store(p.use_gpu?1:0);return;}
+        placement_start=std::chrono::steady_clock::now();placement_choice.store(2);
+    }catch(const std::exception&){}
+}
+extern "C" int lc_projection_plan_choice(){return placement_choice.load();}
+extern "C" void lc_projection_plan_end(const ggml_tensor*w,const ggml_tensor*x,const ggml_tensor*y){
+    if(placement_choice.load()!=2||!gpu)return;
+    try{
+        auto&p=placement.at(w->data)[x->ne[1]];
+        const auto ms=[](auto t){return std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-t).count();};
+        p.cpu_ms+=ms(placement_start);
+        const size_t n=size_t(y->ne[0])*y->ne[1];
+        placement_scratch.resize(n);
+        gpu->select_workgroup(x->ne[1]==1?gpu_single_wg:gpu_batch_wg);
+        auto start=std::chrono::steady_clock::now();
+        const bool ok=gpu->run(w->data,static_cast<const float*>(x->data),placement_scratch.data(),uint32_t(w->ne[1]),uint32_t(w->ne[0]),uint32_t(w->nb[1]),uint32_t(x->ne[1]));
+        p.gpu_ms+=ms(start);++p.trials;
+        const auto*ref=static_cast<const float*>(y->data);
+        p.valid=ok;
+        for(size_t j=0;j<n&&p.valid;j++){
+            const float v=placement_scratch[j];
+            if(!std::isfinite(v)||!std::isfinite(ref[j])||std::fabs(v-ref[j])>0.003f+0.00003f*std::fabs(ref[j]))p.valid=false;
+        }
+        p.use_gpu=p.valid&&p.trials>=2&&p.gpu_ms<0.9*p.cpu_ms;
+    }catch(const std::exception&){gpu.reset();}
+}
 extern "C" int lc_projection_gpu_succeeded(){return gpu_succeeded.load()?1:0;}
 extern "C" int lc_projection_gpu_run(const ggml_tensor*w,const ggml_tensor*x,ggml_tensor*y){
     gpu_succeeded.store(false);
@@ -142,12 +181,12 @@ extern "C" void lc_projection_packed_run(const ggml_tensor*w,const ggml_tensor*x
     }
     if(ith==0){++packed_calls;++calls;}
 }
-extern "C" void lc_projection_close(){selected=0;gpu.reset();ort.reset();repacked.clear();repacked_bytes=0;failure.clear();}
+extern "C" void lc_projection_close(){selected=0;gpu.reset();ort.reset();repacked.clear();repacked_bytes=0;placement.clear();placement_scratch.clear();failure.clear();}
 extern "C" int lc_projection_open(int mode,int nthreads){
     lc_projection_close();calls=0;packed_calls=0;runtime_calls=0;threads=std::max(1,nthreads);selected=mode;
     try{
-        if(mode<1||mode>6)throw std::runtime_error("Invalid backend");
-        if(mode==5){
+        if(mode<1||mode>7)throw std::runtime_error("Invalid backend");
+        if(mode==5||mode==7){
             gpu=std::make_unique<lc_vk::Runtime>();gpu->init();
             // Exercise actual shader against the scalar/NEON reference before accepting the backend.
             std::vector<uint8_t> w(110*2,0x91);for(int i=0;i<2;i++){w[i*110+108]=0;w[i*110+109]=0x30;}
