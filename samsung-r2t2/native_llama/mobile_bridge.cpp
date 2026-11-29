@@ -427,6 +427,7 @@ LC_EXPORT void* lc_llama_open(const char* path,int threads,int gpu_layers){
         const bool mel=gpu_layers==1006||combined||fused_stream||repacked_stream||vulkan_stream||sdot_stream||speculative_stream||resident_stream||projection_auto||full_resident||fixed_cpu||native_ops;
         setenv("LIVECHINESE_Q3_FUSED",fusion?"1":"0",1);
         setenv("LIVECHINESE_INCREMENTAL_MEL",mel?"1":"0",1);
+        setenv("LIVECHINESE_SIMD_MEL",mel?"1":"0",1);
         setenv("LIVECHINESE_ACOUSTIC_GRAPH_CACHE",mel?"1":"0",1);
         setenv("LIVECHINESE_INCREMENTAL_CONV",mel?"1":"0",1);
         setenv("LIVECHINESE_FIXED_KV_GRAPH",fixed_graph?"1":"0",1);

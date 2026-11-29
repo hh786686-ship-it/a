@@ -36,6 +36,21 @@ int main(){
     }
     }
     if(!tested)return 4;
+    {
+        gpu.clear_recorded();
+        std::vector<uint8_t>w(110*64,0x91);
+        for(size_t i=0;i<w.size();i+=110){w[i+108]=0;w[i+109]=0x24;}
+        std::vector<float>x(256),y(64);
+        const auto before=gpu.replays;
+        for(int pass=0;pass<3;pass++){
+            for(auto&a:x)a=values(gen);
+            if(!gpu.run(w.data(),x.data(),y.data(),64,256,110))return 9;
+            for(int r=0;r<64;r++){const float ref=lc_q3::dot(w.data()+size_t(r)*110,x.data(),256);if(std::fabs(y[r]-ref)>0.003f+0.00003f*std::fabs(ref))return 10;}
+        }
+        if(gpu.replays-before!=2)return 11;
+        gpu.clear_recorded();gpu.cache.clear();gpu.cached=0;
+        std::cout<<"Verified command replay on changing activations\n";
+    }
     if(gpu.host_alignment){
         const size_t align=std::max(size_t(gpu.host_alignment),size_t(64));
         const size_t count=std::max(size_t(1024),align/sizeof(float));

@@ -143,6 +143,7 @@ Future<({CaptionEngine engine,String description})> chooseValidatedBackend(Map m
     setNativeEnv('LIVECHINESE_ACOUSTIC_CACHE','1');
     setNativeEnv('LIVECHINESE_PARALLEL_PREFILL','0');
     setNativeEnv('LIVECHINESE_INCREMENTAL_MEL','0');
+    setNativeEnv('LIVECHINESE_SIMD_MEL','0');
     setNativeEnv('LIVECHINESE_ACOUSTIC_GRAPH_CACHE','0');
     setNativeEnv('LIVECHINESE_INCREMENTAL_CONV','0');
     setNativeEnv('LIVECHINESE_ONNX_ENCODER','');

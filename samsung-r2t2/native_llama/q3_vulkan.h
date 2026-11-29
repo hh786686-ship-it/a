@@ -21,11 +21,14 @@ struct Runtime {
  unsigned workgroup=0;
  VkDeviceSize host_alignment=0;
  PFN_vkGetMemoryHostPointerPropertiesEXT host_properties=nullptr;
- uint64_t imported_inputs=0,imported_outputs=0;
+ uint64_t imported_inputs=0,imported_outputs=0,buffer_serial=0,replays=0;
+ struct Recorded {uint64_t weight,input,output;VkPipeline pipeline;uint32_t rows,cols,stride,tokens;VkCommandBuffer command;VkDescriptorSet descriptors;};
+ std::vector<Recorded> recorded;
+ static constexpr uint32_t replay_limit=96;
  VkDescriptorPool pool{}; VkDescriptorSet set{}; VkCommandPool cp{}; VkCommandBuffer cmd{}; VkFence fence{};
  VkPhysicalDeviceMemoryProperties mem{}; VkPhysicalDeviceProperties props{};
  struct Buffer {
-  VkDevice dev{}; VkBuffer buf{}; VkDeviceMemory memory{}; void* map{}; size_t bytes{};
+  VkDevice dev{}; VkBuffer buf{}; VkDeviceMemory memory{}; void* map{}; size_t bytes{}; uint64_t serial{};
   ~Buffer(){if(map)vkUnmapMemory(dev,memory);if(buf)vkDestroyBuffer(dev,buf,nullptr);if(memory)vkFreeMemory(dev,memory,nullptr);}
  };
  struct Entry {const void* key; size_t bytes; std::unique_ptr<Buffer> buffer;};
@@ -40,7 +43,7 @@ struct Runtime {
   if(instance)vkDestroyInstance(instance,nullptr);
  }
  std::unique_ptr<Buffer> alloc(size_t n){
-  auto b=std::make_unique<Buffer>();b->dev=device;b->bytes=n;
+  auto b=std::make_unique<Buffer>();b->dev=device;b->bytes=n;b->serial=++buffer_serial;
   VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};bi.size=n;bi.usage=VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;bi.sharingMode=VK_SHARING_MODE_EXCLUSIVE;
   check(vkCreateBuffer(device,&bi,nullptr,&b->buf));VkMemoryRequirements req{};vkGetBufferMemoryRequirements(device,b->buf,&req);
   uint32_t type=UINT32_MAX;
@@ -53,7 +56,7 @@ struct Runtime {
  // Never import arbitrary unaligned tensor views or claim a copied buffer is zero-copy.
  std::unique_ptr<Buffer> import_host(void*ptr,size_t n,size_t span){
   if(!host_properties||!host_alignment||!ptr||!n||n>span||uintptr_t(ptr)%host_alignment)return {};
-  auto b=std::make_unique<Buffer>();b->dev=device;b->bytes=n;
+  auto b=std::make_unique<Buffer>();b->dev=device;b->bytes=n;b->serial=++buffer_serial;
   VkExternalMemoryBufferCreateInfo external{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO};
   external.handleTypes=VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
   VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};bi.pNext=&external;bi.size=n;bi.usage=VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;bi.sharingMode=VK_SHARING_MODE_EXCLUSIVE;
@@ -143,7 +146,7 @@ struct Runtime {
   }
   if(pipelines.empty())throw std::runtime_error("No working Q3 Vulkan pipeline");
   if(!select_workgroup(64))select_workgroup(pipelines.front().first);
-  VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,3};VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};dpi.maxSets=1;dpi.poolSizeCount=1;dpi.pPoolSizes=&ps;check(vkCreateDescriptorPool(device,&dpi,nullptr,&pool));
+  VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,3*(replay_limit+1)};VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};dpi.maxSets=replay_limit+1;dpi.flags=VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;dpi.poolSizeCount=1;dpi.pPoolSizes=&ps;check(vkCreateDescriptorPool(device,&dpi,nullptr,&pool));
   VkDescriptorSetAllocateInfo da{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};da.descriptorPool=pool;da.descriptorSetCount=1;da.pSetLayouts=&layout;check(vkAllocateDescriptorSets(device,&da,&set));
   VkCommandPoolCreateInfo cpi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};cpi.queueFamilyIndex=family;cpi.flags=VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;check(vkCreateCommandPool(device,&cpi,nullptr,&cp));
   VkCommandBufferAllocateInfo ca{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};ca.commandPool=cp;ca.level=VK_COMMAND_BUFFER_LEVEL_PRIMARY;ca.commandBufferCount=1;check(vkAllocateCommandBuffers(device,&ca,&cmd));
@@ -171,6 +174,10 @@ struct Runtime {
   // Frequently reused matrices stay mapped; no per-token weight upload on hits.
   return dispatch(*it->buffer,padded,x,y,rows,cols,stride,tokens,x_span,y_span);
  }
+ void clear_recorded(){
+  for(auto&r:recorded){vkFreeCommandBuffers(device,cp,1,&r.command);vkFreeDescriptorSets(device,pool,1,&r.descriptors);}
+  recorded.clear();
+ }
  bool dispatch(Buffer&w,size_t padded,const float*x,float*y,uint32_t rows,uint32_t cols,uint32_t stride,uint32_t tokens,size_t x_span,size_t y_span){
   const size_t x_bytes=size_t(cols)*tokens*4,y_bytes=size_t(rows)*tokens*4;
   const uintptr_t xp=uintptr_t(x),yp=uintptr_t(y);
@@ -178,18 +185,40 @@ struct Runtime {
   if((xp<=yp&&yp-xp<x_span)||(yp<=xp&&xp-yp<y_span)){x_span=0;y_span=0;}
   auto shared_in=import_host(const_cast<float*>(x),x_bytes,x_span);
   auto shared_out=import_host(y,y_bytes,y_span);
-  if(!shared_in){if(!in||in->bytes<x_bytes)in=alloc(x_bytes);std::memcpy(in->map,x,x_bytes);}
-  if(!shared_out){if(!out||out->bytes<y_bytes)out=alloc(y_bytes);}
+  if(!shared_in){if(!in||in->bytes<x_bytes){clear_recorded();in=alloc(x_bytes);}std::memcpy(in->map,x,x_bytes);}
+  if(!shared_out){if(!out||out->bytes<y_bytes){clear_recorded();out=alloc(y_bytes);}}
   const auto input_buffer=shared_in?shared_in->buf:in->buf;
   const auto output_buffer=shared_out?shared_out->buf:out->buf;
+  VkCommandBuffer command=cmd;VkDescriptorSet descriptors=set;
+  bool replay=false;
+  const bool reusable=!shared_in&&!shared_out;
+  if(reusable){
+   auto it=std::find_if(recorded.begin(),recorded.end(),[&](const Recorded&r){
+    return r.weight==w.serial&&r.input==in->serial&&r.output==out->serial&&r.pipeline==pipeline&&r.rows==rows&&r.cols==cols&&r.stride==stride&&r.tokens==tokens;
+   });
+   if(it!=recorded.end()){command=it->command;descriptors=it->descriptors;replay=true;++replays;}
+   else if(recorded.size()<replay_limit){
+    VkDescriptorSetAllocateInfo da{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};da.descriptorPool=pool;da.descriptorSetCount=1;da.pSetLayouts=&layout;
+    VkDescriptorSet ds{};
+    if(vkAllocateDescriptorSets(device,&da,&ds)==VK_SUCCESS){
+     VkCommandBufferAllocateInfo ca{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};ca.commandPool=cp;ca.level=VK_COMMAND_BUFFER_LEVEL_PRIMARY;ca.commandBufferCount=1;
+     VkCommandBuffer cb{};
+     if(vkAllocateCommandBuffers(device,&ca,&cb)==VK_SUCCESS){
+      recorded.push_back({w.serial,in->serial,out->serial,pipeline,rows,cols,stride,tokens,cb,ds});command=cb;descriptors=ds;
+     }else vkFreeDescriptorSets(device,pool,1,&ds);
+    }
+   }
+  }
+  if(!replay){
   VkDescriptorBufferInfo infos[3]={{w.buf,0,padded},{input_buffer,0,x_bytes},{output_buffer,0,y_bytes}};
-  VkWriteDescriptorSet writes[3]{};for(uint32_t i=0;i<3;i++){writes[i].sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;writes[i].dstSet=set;writes[i].dstBinding=i;writes[i].descriptorCount=1;writes[i].descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;writes[i].pBufferInfo=&infos[i];}vkUpdateDescriptorSets(device,3,writes,0,nullptr);
-  check(vkResetCommandBuffer(cmd,0));VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};begin.flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;check(vkBeginCommandBuffer(cmd,&begin));
-  vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,pipeline);vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,pl,0,1,&set,0,nullptr);
-  uint32_t push[]={rows,cols,stride,tokens};vkCmdPushConstants(cmd,pl,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(push),push);vkCmdDispatch(cmd,rows,tokens,1);
+  VkWriteDescriptorSet writes[3]{};for(uint32_t i=0;i<3;i++){writes[i].sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;writes[i].dstSet=descriptors;writes[i].dstBinding=i;writes[i].descriptorCount=1;writes[i].descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;writes[i].pBufferInfo=&infos[i];}vkUpdateDescriptorSets(device,3,writes,0,nullptr);
+  check(vkResetCommandBuffer(command,0));VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};begin.flags=command==cmd?VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT:0;check(vkBeginCommandBuffer(command,&begin));
+  vkCmdBindPipeline(command,VK_PIPELINE_BIND_POINT_COMPUTE,pipeline);vkCmdBindDescriptorSets(command,VK_PIPELINE_BIND_POINT_COMPUTE,pl,0,1,&descriptors,0,nullptr);
+  uint32_t push[]={rows,cols,stride,tokens};vkCmdPushConstants(command,pl,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(push),push);vkCmdDispatch(command,rows,tokens,1);
   VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};barrier.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT;barrier.dstAccessMask=VK_ACCESS_HOST_READ_BIT;
-  vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,1,&barrier,0,nullptr,0,nullptr);
-  check(vkEndCommandBuffer(cmd));check(vkResetFences(device,1,&fence));VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};submit.commandBufferCount=1;submit.pCommandBuffers=&cmd;
+  vkCmdPipelineBarrier(command,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,1,&barrier,0,nullptr,0,nullptr);
+  check(vkEndCommandBuffer(command));}
+  check(vkResetFences(device,1,&fence));VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};submit.commandBufferCount=1;submit.pCommandBuffers=&command;
   check(vkQueueSubmit(queue,1,&submit,fence));check(vkWaitForFences(device,1,&fence,VK_TRUE,UINT64_MAX));if(shared_in)++imported_inputs;
   if(shared_out)++imported_outputs;else std::memcpy(y,out->map,y_bytes);
   return true;
