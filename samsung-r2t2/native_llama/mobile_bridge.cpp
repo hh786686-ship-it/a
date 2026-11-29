@@ -165,7 +165,8 @@ LC_EXPORT void* lc_llama_open(const char* path,int threads,int gpu_layers){
         if(!open||!e->encode||!e->free_audio)throw std::runtime_error("Crisp audio API unavailable");
         setenv("CRISP_AUDIO_WINDOWED_ATTN","1",1);
         setenv("LIVECHINESE_ACOUSTIC_CACHE","1",1);
-        e->parallel_head=gpu_layers==0 && threads>=4;
+        e->parallel_head=gpu_layers==1000 && threads>=4;
+        if(gpu_layers==1000)gpu_layers=0;
         e->audio=open(path,e->parallel_head?threads/2:threads);if(!e->audio)throw std::runtime_error("Q3 audio open failed");
         llama_backend_init();
         if(gpu_layers<0){

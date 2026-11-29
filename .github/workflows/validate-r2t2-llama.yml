@@ -51,7 +51,7 @@ jobs:
           ffmpeg -v error -i /tmp/mandarin.wav -ar 16000 -ac 1 -f f32le /tmp/mandarin.pcm
           c++ -O2 samsung-r2t2/native_llama/hybrid_decoder.cpp -I/tmp/llama/include -I/tmp/llama/ggml/include -L/tmp/llama/build/bin -Wl,-rpath,/tmp/llama/build/bin -l:libllama.so.0 -o /tmp/hybrid-decoder
           time /tmp/encoder /tmp/original.gguf /tmp/mandarin.pcm /tmp/embeddings.bin
-          time env LD_LIBRARY_PATH=/tmp/llama/build/bin /tmp/hybrid-decoder /tmp/original.gguf /tmp/embeddings.bin /tmp/transcript.txt
+          python3 samsung-r2t2/scripts/benchmark_q3_transcript.py --engine llama-cpu --pcm /tmp/mandarin.pcm --transcript /tmp/transcript.txt -- env LD_LIBRARY_PATH=/tmp/llama/build/bin /tmp/hybrid-decoder /tmp/original.gguf /tmp/embeddings.bin /tmp/transcript.txt
           cat /tmp/transcript.txt
           python3 - <<'PY'
           import pathlib,re

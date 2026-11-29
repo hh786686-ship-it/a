@@ -57,7 +57,7 @@ jobs:
           "$encoder" /tmp/original.gguf /tmp/mandarin.pcm /tmp/embeddings.bin
       - name: Execute every decoder layer and generate transcript
         run: |
-          time python3 samsung-r2t2/scripts/full_mnn_tvm_q3_decoder.py /tmp/original.gguf /tmp/embeddings.bin /tmp/tokenizer.json /tmp/transcript.txt --max-tokens 16
+          python3 samsung-r2t2/scripts/benchmark_q3_transcript.py --engine "$R2T2_DECODER_BACKEND" --pcm /tmp/mandarin.pcm --transcript /tmp/transcript.txt -- python3 samsung-r2t2/scripts/full_mnn_tvm_q3_decoder.py /tmp/original.gguf /tmp/embeddings.bin /tmp/tokenizer.json /tmp/transcript.txt --max-tokens 16
           python3 - <<'PY'
           import pathlib,re
           s=pathlib.Path('/tmp/transcript.txt').read_text()

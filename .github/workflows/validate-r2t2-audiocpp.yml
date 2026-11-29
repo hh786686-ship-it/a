@@ -35,7 +35,7 @@ jobs:
       - name: Build CPU engine and C ABI on host
         run: |
           sudo apt-get update
-          sudo apt-get install -y ninja-build libssl-dev espeak-ng
+          sudo apt-get install -y ninja-build libssl-dev espeak-ng ffmpeg
           cmake -S /tmp/audiocpp -B /tmp/audiocpp/build -G Ninja -DCMAKE_BUILD_TYPE=Release -DENGINE_ENABLE_CUDA=OFF -DENGINE_ENABLE_HIP=OFF -DENGINE_ENABLE_VULKAN=OFF -DENGINE_ENABLE_METAL=OFF -DAUDIOCPP_BUILD_C_API=ON -DAUDIOCPP_BUILD_NATIVE_MODEL_MANAGER=OFF
           cmake --build /tmp/audiocpp/build --target audiocpp audiocpp_cli -j 2
       - name: Run original checkpoint on synthetic Mandarin audio
@@ -43,6 +43,7 @@ jobs:
           espeak-ng -v cmn -w /tmp/mandarin.wav '你好，今天天气很好。'
           exe=$(find /tmp/audiocpp/build -type f -name audiocpp_cli -perm -u+x | head -1)
           test -n "$exe"
-          timeout 300 "$exe" --task asr --mode streaming --family confucius4_r2t2 --model /tmp/r2t2-model --backend cpu --audio /tmp/mandarin.wav --session-option confucius4_r2t2.chunk_size_ms=800 --text-out /tmp/transcript.txt
+          ffmpeg -v error -i /tmp/mandarin.wav -ar 16000 -ac 1 -f f32le /tmp/mandarin.pcm
+          python3 samsung-r2t2/scripts/benchmark_q3_transcript.py --engine audiocpp-cpu --pcm /tmp/mandarin.pcm --transcript /tmp/transcript.txt -- timeout 300 "$exe" --task asr --mode streaming --family confucius4_r2t2 --model /tmp/r2t2-model --backend cpu --audio /tmp/mandarin.wav --session-option confucius4_r2t2.chunk_size_ms=800 --text-out /tmp/transcript.txt
           test -s /tmp/transcript.txt
           cat /tmp/transcript.txt
