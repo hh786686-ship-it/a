@@ -1,5 +1,6 @@
 #include "ggml.h"
 #include "packed_q3.h"
+#include "q3_vulkan.h"
 #include "onnxruntime_c_api.h"
 #include "lc_gemm_model.h"
 #include <MNN/expr/ExprCreator.hpp>
@@ -65,6 +66,7 @@ struct OrtProjection {
     }
 };
 std::unique_ptr<OrtProjection> ort;
+std::unique_ptr<lc_vk::Runtime> gpu;
 void multiply(const float*a,const float*b,float*c,int m,int n,int k){
     if(selected==1){ort->run(a,b,c,m,n,k);return;}
     if(selected==2){
@@ -84,11 +86,19 @@ void multiply(const float*a,const float*b,float*c,int m,int n,int k){
 }
 }
 extern "C" int lc_projection_active(){return selected!=0;}
-extern "C" int lc_projection_q3_only(){return selected==4;}
+extern "C" int lc_projection_q3_only(){return selected==4||selected==5;}
 extern "C" const char* lc_projection_error(){return failure.c_str();}
 extern "C" unsigned long lc_projection_calls(){return calls.load();}
 extern "C" unsigned long lc_projection_packed_calls(){return packed_calls.load();}
 extern "C" unsigned long lc_projection_runtime_calls(){return runtime_calls.load();}
+extern "C" int lc_projection_gpu_active(){return selected==5;}
+extern "C" int lc_projection_gpu_run(const ggml_tensor*w,const ggml_tensor*x,ggml_tensor*y){
+    if(!gpu||x->ne[1]!=1)return 0;
+    try{
+        if(gpu->run(w->data,static_cast<const float*>(x->data),static_cast<float*>(y->data),uint32_t(w->ne[1]),uint32_t(w->ne[0]),uint32_t(w->nb[1]))){++calls;++packed_calls;++runtime_calls;return 1;}
+    }catch(const std::exception&){gpu.reset();}
+    return 0;
+}
 extern "C" void lc_projection_packed_run(const ggml_tensor*w,const ggml_tensor*x,ggml_tensor*y,int ith,int nth){
     const int k=int(w->ne[0]),n=int(w->ne[1]),m=int(x->ne[1]);
     const auto*src=static_cast<const float*>(x->data);auto*dst=static_cast<float*>(y->data);
@@ -105,11 +115,20 @@ extern "C" void lc_projection_packed_run(const ggml_tensor*w,const ggml_tensor*x
     }
     if(ith==0){++packed_calls;++calls;}
 }
-extern "C" void lc_projection_close(){selected=0;ort.reset();failure.clear();}
+extern "C" void lc_projection_close(){selected=0;gpu.reset();ort.reset();failure.clear();}
 extern "C" int lc_projection_open(int mode,int nthreads){
     lc_projection_close();calls=0;packed_calls=0;runtime_calls=0;threads=std::max(1,nthreads);selected=mode;
     try{
-        if(mode<1||mode>4)throw std::runtime_error("Invalid backend");
+        if(mode<1||mode>5)throw std::runtime_error("Invalid backend");
+        if(mode==5){
+            gpu=std::make_unique<lc_vk::Runtime>();gpu->init();
+            // Exercise actual shader against the scalar/NEON reference before accepting the backend.
+            std::vector<uint8_t> w(110*2,0x91);for(int i=0;i<2;i++){w[i*110+108]=0;w[i*110+109]=0x30;}
+            float x[256],y[2];for(int i=0;i<256;i++)x[i]=float(i%17-8)/8;
+            if(!gpu->run(w.data(),x,y,2,256,110))throw std::runtime_error("Q3 Vulkan self-test unavailable");
+            for(int i=0;i<2;i++){float ref=lc_q3::dot(w.data()+i*110,x,256);if(!std::isfinite(y[i])||std::fabs(y[i]-ref)>0.002f+0.00002f*std::fabs(ref))throw std::runtime_error("Q3 Vulkan numerical mismatch");}
+            gpu->cache.clear();gpu->cached=0;return 0;
+        }
         if(mode==4)return 0; // packed Q3 only; other types use native GGML
         if(mode==1){ort=std::make_unique<OrtProjection>();ort->init();}
         // Fail closed if the selected runtime cannot execute a known matrix.
@@ -117,7 +136,7 @@ extern "C" int lc_projection_open(int mode,int nthreads){
         multiply(a,b,c,2,2,3);
         if(c[0]!=4||c[1]!=2||c[2]!=10||c[3]!=5)throw std::runtime_error("Projection self-test mismatch");
         return 0;
-    }catch(const std::exception& e){failure=e.what();selected=0;ort.reset();return -1;}
+    }catch(const std::exception& e){failure=e.what();selected=0;gpu.reset();ort.reset();return -1;}
 }
 extern "C" int lc_projection_run(const ggml_tensor*w,const ggml_tensor*x,ggml_tensor*y){
     try{
