@@ -207,9 +207,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create samsung-r2t2-a16-v0.34.0 \
+          gh release create samsung-r2t2-a16-v0.35.0 \
             build/app/outputs/flutter-apk/app-release.apk#LiveChinese-R2T2-A16.apk \
             --target "$GITHUB_SHA" \
-            --title "Live Chinese R2T2 – Samsung A16 v0.34.0" \
-            --notes "Restore one-second audio windows and six-second bounded queue after v0.33 latency regression; cap runaway generation at 24 tokens per chunk. Retain scrolling fix, models, overlay and signing. Experimental ONNX/NNAPI disabled by default. Physical latency and accuracy unverified; advanced decoder acceleration not implemented." \
+            --title "Live Chinese R2T2 – Samsung A16 v0.35.0" \
+            --notes "Native CPU decoder exact causal prefix KV reuse; unchanged audio windows, model files, overlay and signing. Speed and accuracy on device unverified. Other advanced acceleration not implemented." \
             --prerelease
