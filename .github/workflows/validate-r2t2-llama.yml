@@ -7,6 +7,7 @@ on:
       - '.github/workflows/validate-r2t2-llama.yml'
       - 'samsung-r2t2/scripts/repack_q3_llama.py'
       - 'samsung-r2t2/scripts/patch_llama_direct_q3.py'
+      - 'samsung-r2t2/scripts/patch_llama_fusion.py'
       - 'samsung-r2t2/native_llama/**'
 permissions:
   contents: read
@@ -26,6 +27,8 @@ jobs:
           git clone https://github.com/ggml-org/llama.cpp.git /tmp/llama
           git -C /tmp/llama checkout ad6c66839af3c5646fba8c6c2e2087a1e4e38948
           python3 samsung-r2t2/scripts/patch_llama_direct_q3.py /tmp/llama
+          cp samsung-r2t2/native_llama/packed_q3.h /tmp/llama/src/models/
+          python3 samsung-r2t2/scripts/patch_llama_fusion.py /tmp/llama
           cmake -S /tmp/llama -B /tmp/llama/build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TOOLS=OFF -DLLAMA_BUILD_SERVER=OFF -DGGML_CUDA=OFF -DGGML_VULKAN=OFF
           cmake --build /tmp/llama/build --target llama -j 2
       - name: Verify embedding input and finite logits
@@ -59,3 +62,6 @@ jobs:
           assert re.search(r'[\u3400-\u9fff]',text),repr(text)
           print('Mandarin output present; accuracy and phone latency not established')
           PY
+      - name: Measure fused QKV and gate/up on same checkpoint and audio
+        run: |
+          python3 samsung-r2t2/scripts/benchmark_q3_transcript.py --engine llama-fused --pcm /tmp/mandarin.pcm --transcript /tmp/fused.txt -- env LIVECHINESE_Q3_FUSED=1 LD_LIBRARY_PATH=/tmp/llama/build/bin /tmp/hybrid-decoder /tmp/original.gguf /tmp/embeddings.bin /tmp/fused.txt

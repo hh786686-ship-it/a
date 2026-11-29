@@ -302,6 +302,11 @@ LC_EXPORT void* lc_llama_open(const char* path,int threads,int gpu_layers){
         const bool sdot=gpu_layers==1002;
         e->adaptive=gpu_layers==1003;
         const bool sampler_mode=gpu_layers==1004;
+        const bool fusion=gpu_layers==1005;
+        const bool mel=gpu_layers==1006;
+        setenv("LIVECHINESE_Q3_FUSED",fusion?"1":"0",1);
+        setenv("LIVECHINESE_INCREMENTAL_MEL",mel?"1":"0",1);
+        if(fusion||mel)gpu_layers=0;
         setenv("LIVECHINESE_Q3_SDOT",sdot?"1":"0",1);
         if(sdot)gpu_layers=-3;
         if(e->adaptive||sampler_mode)gpu_layers=0;
