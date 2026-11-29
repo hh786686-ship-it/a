@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Create a llama.cpp Qwen3 decoder view of the original GGUF.
 No tensor is dequantized, requantized, transposed or changed.
-The data section is copied byte-for-byte, including unreferenced audio tensors.
+Selected decoder tensors are copied byte-for-byte to contiguous aligned offsets.
 """
 import argparse
 import hashlib
@@ -87,22 +87,45 @@ def convert(src,dst):
             for suffix in ("attn_norm","attn_q","attn_k","attn_v","attn_output","attn_q_norm","attn_k_norm","ffn_norm","ffn_gate","ffn_up","ffn_down"):
                 assert f"blk.{i}.{suffix}.weight" in keep, (i,suffix)
         assert all(k in keep for k in ("token_embd.weight","output_norm.weight","output.weight"))
-        header=b"GGUF"+pack("IQQ",3,len(keep),len(out))
+        f.seek(0,2)
+        data_length=f.tell()-offset
+        ordered=sorted(tensors.items(),key=lambda item:struct.unpack_from("<Q",item[1],len(item[1])-8)[0])
+        positions=[struct.unpack_from("<Q",v,len(v)-8)[0] for _,v in ordered]+[data_length]
+        spans={k:(positions[i],positions[i+1]-positions[i]) for i,(k,_) in enumerate(ordered)}
+        target={}; copies=[]; cursor=0
+        for k,v in keep.items():
+            old,n=spans[k]
+            assert old%alignment==0 and n>0
+            # The original span contains tensor bytes and alignment padding.
+            # Last span may have trailing padding; copy it verbatim.
+            target[k]=v[:-8]+pack("Q",cursor)
+            copies.append((k,old,n,cursor))
+            cursor=align(cursor+n,alignment)
+        header=b"GGUF"+pack("IQQ",3,len(target),len(out))
         header+=b"".join(st(k)+v for k,v in out.items())
-        header+=b"".join(st(k)+v for k,v in keep.items())
+        header+=b"".join(st(k)+v for k,v in target.items())
         with dst.open("wb") as g:
             g.write(header); g.write(bytes(align(len(header),alignment)-len(header)))
-            f.seek(offset); shutil.copyfileobj(f,g,1024*1024)
+            for k,old,n,new in copies:
+                f.seek(offset+old)
+                remaining=n
+                while remaining:
+                    b=f.read(min(remaining,1024*1024))
+                    if not b: raise EOFError(k)
+                    g.write(b); remaining-=len(b)
+                g.write(bytes(align(n,alignment)-n))
     with src.open("rb") as f,dst.open("rb") as g:
         _,actual,target_offset,_=parse(g)
-        assert actual==keep, "Tensor descriptors changed"
-        f.seek(offset); g.seek(target_offset)
+        assert actual==target, "Tensor descriptors changed"
         ha,hb=hashlib.sha256(),hashlib.sha256()
-        while True:
-            a,b=f.read(1024*1024),g.read(1024*1024)
-            if a!=b: raise ValueError("Tensor payload differs")
-            if not a: break
-            ha.update(a);hb.update(b)
+        for k,old,n,new in copies:
+            assert actual[k][:-8]==keep[k][:-8], k
+            f.seek(offset+old);g.seek(target_offset+new)
+            remaining=n
+            while remaining:
+                a,b=f.read(min(remaining,1024*1024)),g.read(min(remaining,1024*1024))
+                if not a or a!=b: raise ValueError("Tensor payload differs: "+k)
+                remaining-=len(a);ha.update(a);hb.update(b)
         print(json.dumps({"decoder_tensors":len(keep),"payload_sha256":ha.hexdigest(),"identical":ha.digest()==hb.digest()}))
 if __name__=="__main__":
     p=argparse.ArgumentParser()
