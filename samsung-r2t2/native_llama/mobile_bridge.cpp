@@ -414,6 +414,15 @@ LC_EXPORT const char* lc_llama_feed(void*p,const float*pcm,int n){
         e.pcm.insert(e.pcm.end(),pcm,pcm+n);e.recognize(false);return e.published.c_str();
     }catch(const std::exception&ex){last_error=ex.what();return nullptr;}
 }
+LC_EXPORT const char* lc_llama_poll(void*p){
+    try{
+        auto&e=*static_cast<Engine*>(p);
+        if(!e.pipeline)return e.published.c_str();
+        std::lock_guard<std::mutex> lock(e.mutex);
+        if(!e.pipeline_error.empty())throw std::runtime_error(e.pipeline_error);
+        static thread_local std::string out;out=e.snapshot;return out.c_str();
+    }catch(const std::exception&ex){last_error=ex.what();return nullptr;}
+}
 LC_EXPORT const char* lc_llama_finish(void*p){
     try{auto&e=*static_cast<Engine*>(p);if(e.pipeline){static thread_local std::string out;out=e.finish_pipeline();return out.c_str();}e.recognize(true);return e.published.c_str();}
     catch(const std::exception&ex){last_error=ex.what();return nullptr;}
