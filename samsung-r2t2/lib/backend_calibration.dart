@@ -1,5 +1,6 @@
 import 'dart:math' as math;
 import 'dart:typed_data';
+import 'alternative_r2t2.dart';
 
 /// Small offline Mandarin calibration fixture; no recognition model is added.
 final class CalibrationSample {
@@ -38,4 +39,46 @@ bool passesAccuracy(List<CalibrationSample> fixtures,List<String> baseline,List<
        errors>chineseErrors(fixtures[i].expected,baseline[i])) return false;
   }
   return true;
+}
+
+final class CalibrationResult {
+  final List<String> transcripts;
+  final int firstCaptionMs, finalDelayMs;
+  const CalibrationResult(this.transcripts,this.firstCaptionMs,this.finalDelayMs);
+  int get score => firstCaptionMs+finalDelayMs;
+}
+
+/// Replay fixture chunks at an 800 ms microphone cadence, including actual
+/// native compute and polling delay. This measures synthetic fixture latency,
+/// not arbitrary live-speech latency.
+Future<CalibrationResult> calibrate(CaptionEngine engine,List<CalibrationSample> fixtures) async {
+  final transcripts=<String>[];
+  var firstSum=0, finalSum=0;
+  for(final fixture in fixtures){
+    engine.start();
+    final expected=chineseCharacters(fixture.expected);
+    final watch=Stopwatch()..start();
+    int? first;
+    void observe(String text) {
+      final chars=chineseCharacters(text);
+      if(first==null&&expected.length>=2&&chars.length>=2&&
+          chars[0]==expected[0]&&chars[1]==expected[1]) first=watch.elapsedMilliseconds;
+    }
+    for(var off=0;off<fixture.pcm.length;off+=12800){
+      final end=math.min(off+12800,fixture.pcm.length);
+      final due=(end*1000)~/16000;
+      while(watch.elapsedMilliseconds<due){
+        await Future<void>.delayed(Duration(milliseconds:math.min(50,due-watch.elapsedMilliseconds)));
+        if(engine is LlamaR2T2&&off>0)observe(engine.poll());
+      }
+      observe(engine.feed(Float32List.sublistView(fixture.pcm,off,end)));
+    }
+    final text=engine.finish();
+    observe(text);
+    final elapsed=watch.elapsedMilliseconds;
+    transcripts.add(text);
+    firstSum+=first??elapsed;
+    finalSum+=math.max(0,elapsed-(fixture.pcm.length*1000)~/16000);
+  }
+  return CalibrationResult(transcripts,firstSum~/fixtures.length,finalSum~/fixtures.length);
 }
