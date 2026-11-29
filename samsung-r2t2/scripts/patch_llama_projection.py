@@ -11,6 +11,7 @@ assert s.count(marker)==1
 s=s.replace(marker,'''extern int lc_projection_active(void);
 extern int lc_projection_q3_only(void);
 extern int lc_projection_gpu_active(void);
+extern int lc_projection_gpu_succeeded(void);
 extern int lc_projection_gpu_run(const struct ggml_tensor *,const struct ggml_tensor *,struct ggml_tensor *);
 extern int lc_projection_run(const struct ggml_tensor *,const struct ggml_tensor *,struct ggml_tensor *);
 extern void lc_projection_packed_run(const struct ggml_tensor *,const struct ggml_tensor *,struct ggml_tensor *,int,int);
@@ -30,11 +31,13 @@ s=s[:at]+'''    // All worker threads take the same branch. The selected backend
         src0->ne[0] >= 256 && src0->ne[1] >= 64 &&
         ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst)) {
         if (src0->type == GGML_TYPE_Q3_K && src0->ne[0] % 256 == 0) {
-            if (lc_projection_gpu_active() && src1->ne[1] == 1) {
-                // One worker owns the queue. If the shader declines or fails, that
-                // same worker computes the complete result, avoiding shared flags.
-                if (params->ith == 0 && !lc_projection_gpu_run(src0,src1,dst))
-                    lc_projection_packed_run(src0,src1,dst,0,1);
+            if (lc_projection_gpu_active() && src1->ne[1] <= 16) {
+                // One worker owns the queue. Synchronize the result so all CPU
+                // workers can share fallback work if the GPU cannot run it.
+                if (params->ith == 0) lc_projection_gpu_run(src0,src1,dst);
+                ggml_barrier(params->threadpool);
+                if (!lc_projection_gpu_succeeded())
+                    lc_projection_packed_run(src0,src1,dst,params->ith,params->nth);
             } else {
                 lc_projection_packed_run(src0,src1,dst,params->ith,params->nth);
             }
