@@ -7,6 +7,7 @@
 #include <vector>
 #include <memory>
 #include <cstdint>
+#include <utility>
 #include "q3_spv.h"
 
 // Single queue, persistent coherent buffers, bounded immutable weight cache.
@@ -16,6 +17,8 @@ inline void check(VkResult r){if(r!=VK_SUCCESS)throw std::runtime_error("Q3 Vulk
 struct Runtime {
  VkInstance instance{}; VkPhysicalDevice physical{}; VkDevice device{}; VkQueue queue{};
  VkDescriptorSetLayout layout{}; VkPipelineLayout pl{}; VkPipeline pipeline{};
+ std::vector<std::pair<unsigned,VkPipeline>> pipelines;
+ unsigned workgroup=0;
  VkDescriptorPool pool{}; VkDescriptorSet set{}; VkCommandPool cp{}; VkCommandBuffer cmd{}; VkFence fence{};
  VkPhysicalDeviceMemoryProperties mem{}; VkPhysicalDeviceProperties props{};
  struct Buffer {
@@ -28,7 +31,7 @@ struct Runtime {
  ~Runtime(){
   if(device){vkDeviceWaitIdle(device);cache.clear();in.reset();out.reset();staging.reset();
    if(fence)vkDestroyFence(device,fence,nullptr);if(cp)vkDestroyCommandPool(device,cp,nullptr);
-   if(pool)vkDestroyDescriptorPool(device,pool,nullptr);if(pipeline)vkDestroyPipeline(device,pipeline,nullptr);
+   if(pool)vkDestroyDescriptorPool(device,pool,nullptr);for(auto &p:pipelines)if(p.second)vkDestroyPipeline(device,p.second,nullptr);
    if(pl)vkDestroyPipelineLayout(device,pl,nullptr);if(layout)vkDestroyDescriptorSetLayout(device,layout,nullptr);
    vkDestroyDevice(device,nullptr);}
   if(instance)vkDestroyInstance(instance,nullptr);
@@ -52,20 +55,35 @@ struct Runtime {
    for(uint32_t i=0;i<n;i++)if(q[i].queueCount&&(q[i].queueFlags&VK_QUEUE_COMPUTE_BIT)){physical=d;family=i;break;}if(physical)break;}
   if(!physical)throw std::runtime_error("No Vulkan compute queue");
   vkGetPhysicalDeviceMemoryProperties(physical,&mem);vkGetPhysicalDeviceProperties(physical,&props);
-  if(props.limits.maxComputeWorkGroupInvocations<64||props.limits.maxComputeWorkGroupSize[0]<64)throw std::runtime_error("Unsupported workgroup");
+  if(props.limits.maxComputeWorkGroupInvocations<32||props.limits.maxComputeWorkGroupSize[0]<32)throw std::runtime_error("Unsupported workgroup");
   float priority=1;VkDeviceQueueCreateInfo qi{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};qi.queueFamilyIndex=family;qi.queueCount=1;qi.pQueuePriorities=&priority;
   VkDeviceCreateInfo di{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};di.queueCreateInfoCount=1;di.pQueueCreateInfos=&qi;check(vkCreateDevice(physical,&di,nullptr,&device));vkGetDeviceQueue(device,family,0,&queue);
   VkDescriptorSetLayoutBinding bindings[3]{};for(uint32_t i=0;i<3;i++){bindings[i].binding=i;bindings[i].descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;bindings[i].descriptorCount=1;bindings[i].stageFlags=VK_SHADER_STAGE_COMPUTE_BIT;}
   VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};li.bindingCount=3;li.pBindings=bindings;check(vkCreateDescriptorSetLayout(device,&li,nullptr,&layout));
   VkPushConstantRange range{VK_SHADER_STAGE_COMPUTE_BIT,0,16};VkPipelineLayoutCreateInfo pi{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};pi.setLayoutCount=1;pi.pSetLayouts=&layout;pi.pushConstantRangeCount=1;pi.pPushConstantRanges=&range;check(vkCreatePipelineLayout(device,&pi,nullptr,&pl));
-  VkShaderModuleCreateInfo si{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};si.codeSize=sizeof(lc_q3_spv);si.pCode=lc_q3_spv;VkShaderModule shader{};check(vkCreateShaderModule(device,&si,nullptr,&shader));
-  VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};ci.layout=pl;ci.stage.sType=VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;ci.stage.stage=VK_SHADER_STAGE_COMPUTE_BIT;ci.stage.module=shader;ci.stage.pName="main";
-  auto result=vkCreateComputePipelines(device,VK_NULL_HANDLE,1,&ci,nullptr,&pipeline);vkDestroyShaderModule(device,shader,nullptr);check(result);
+  auto add_pipeline=[&](unsigned wg,const uint32_t*code,size_t size){
+   if(wg>props.limits.maxComputeWorkGroupInvocations||wg>props.limits.maxComputeWorkGroupSize[0])return;
+   VkShaderModuleCreateInfo si{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};si.codeSize=size;si.pCode=code;VkShaderModule shader{};
+   if(vkCreateShaderModule(device,&si,nullptr,&shader)!=VK_SUCCESS)return;
+   VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};ci.layout=pl;ci.stage.sType=VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;ci.stage.stage=VK_SHADER_STAGE_COMPUTE_BIT;ci.stage.module=shader;ci.stage.pName="main";
+   VkPipeline candidate{};
+   auto result=vkCreateComputePipelines(device,VK_NULL_HANDLE,1,&ci,nullptr,&candidate);vkDestroyShaderModule(device,shader,nullptr);
+   if(result==VK_SUCCESS)pipelines.emplace_back(wg,candidate);else if(candidate)vkDestroyPipeline(device,candidate,nullptr);
+  };
+  add_pipeline(32,lc_q3_spv_32,sizeof(lc_q3_spv_32));
+  add_pipeline(64,lc_q3_spv_64,sizeof(lc_q3_spv_64));
+  add_pipeline(128,lc_q3_spv_128,sizeof(lc_q3_spv_128));
+  if(pipelines.empty())throw std::runtime_error("No working Q3 Vulkan pipeline");
+  if(!select_workgroup(64))select_workgroup(pipelines.front().first);
   VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,3};VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};dpi.maxSets=1;dpi.poolSizeCount=1;dpi.pPoolSizes=&ps;check(vkCreateDescriptorPool(device,&dpi,nullptr,&pool));
   VkDescriptorSetAllocateInfo da{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};da.descriptorPool=pool;da.descriptorSetCount=1;da.pSetLayouts=&layout;check(vkAllocateDescriptorSets(device,&da,&set));
   VkCommandPoolCreateInfo cpi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};cpi.queueFamilyIndex=family;cpi.flags=VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;check(vkCreateCommandPool(device,&cpi,nullptr,&cp));
   VkCommandBufferAllocateInfo ca{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};ca.commandPool=cp;ca.level=VK_COMMAND_BUFFER_LEVEL_PRIMARY;ca.commandBufferCount=1;check(vkAllocateCommandBuffers(device,&ca,&cmd));
   VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};check(vkCreateFence(device,&fi,nullptr,&fence));
+ }
+ bool select_workgroup(unsigned wg){
+  for(const auto &p:pipelines)if(p.first==wg){pipeline=p.second;workgroup=wg;return true;}
+  return false;
  }
  bool run(const void* weights,const float* x,float* y,uint32_t rows,uint32_t cols,uint32_t stride,uint32_t tokens=1){
   size_t bytes=size_t(rows)*stride,padded=(bytes+3)&~size_t(3);

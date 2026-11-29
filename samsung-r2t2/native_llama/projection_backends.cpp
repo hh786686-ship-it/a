@@ -12,6 +12,8 @@
 #include <dlfcn.h>
 #include <memory>
 #include <mutex>
+#include <chrono>
+#include <limits>
 #include <unordered_map>
 #include <stdexcept>
 #include <string>
@@ -69,6 +71,7 @@ struct OrtProjection {
 };
 std::unique_ptr<OrtProjection> ort;
 std::unique_ptr<lc_vk::Runtime> gpu;
+unsigned gpu_single_wg=64,gpu_batch_wg=64;
 std::atomic<bool> gpu_succeeded{false};
 using Repacked=std::vector<lc_q3::RepackedBlock>;
 std::mutex repack_mutex;
@@ -115,6 +118,7 @@ extern "C" int lc_projection_gpu_succeeded(){return gpu_succeeded.load()?1:0;}
 extern "C" int lc_projection_gpu_run(const ggml_tensor*w,const ggml_tensor*x,ggml_tensor*y){
     gpu_succeeded.store(false);
     if(!gpu||x->ne[1]<1||x->ne[1]>16)return 0;
+    gpu->select_workgroup(x->ne[1]==1?gpu_single_wg:gpu_batch_wg);
     try{
         if(gpu->run(w->data,static_cast<const float*>(x->data),static_cast<float*>(y->data),uint32_t(w->ne[1]),uint32_t(w->ne[0]),uint32_t(w->nb[1]),uint32_t(x->ne[1]))){gpu_succeeded.store(true);++calls;++packed_calls;++runtime_calls;return 1;}
     }catch(const std::exception&){gpu.reset();}
@@ -150,7 +154,36 @@ extern "C" int lc_projection_open(int mode,int nthreads){
             float x[256],y[2];for(int i=0;i<256;i++)x[i]=float(i%17-8)/8;
             if(!gpu->run(w.data(),x,y,2,256,110))throw std::runtime_error("Q3 Vulkan self-test unavailable");
             for(int i=0;i<2;i++){float ref=lc_q3::dot(w.data()+i*110,x,256);if(!std::isfinite(y[i])||std::fabs(y[i]-ref)>0.002f+0.00002f*std::fabs(ref))throw std::runtime_error("Q3 Vulkan numerical mismatch");}
-            gpu->cache.clear();gpu->cached=0;return 0;
+            gpu->cache.clear();gpu->cached=0;
+            // Compare workgroup sizes on representative Q3 geometry, using real
+            // dispatch timings and verifying all output rows against CPU.
+            auto tune=[&](unsigned tokens){
+                constexpr unsigned rows=128,cols=1024,stride=cols/256*110;
+                std::vector<uint8_t> weights(rows*stride);
+                for(size_t i=0;i<weights.size();i++)weights[i]=uint8_t((i*73u+19u)&255u);
+                for(size_t i=0;i<weights.size();i+=110){weights[i+108]=0;weights[i+109]=0x24;}
+                std::vector<float> input(cols*tokens),result(rows*tokens),reference(rows*tokens);
+                for(size_t i=0;i<input.size();i++)input[i]=float(int(i%29)-14)/14;
+                for(unsigned t=0;t<tokens;t++)for(unsigned j=0;j<rows;j++)
+                    reference[t*rows+j]=lc_q3::dot(weights.data()+j*stride,input.data()+t*cols,cols);
+                double best=std::numeric_limits<double>::infinity();unsigned chosen=0;
+                for(unsigned wg:{32u,64u,128u}){
+                    if(!gpu->select_workgroup(wg))continue;
+                    if(!gpu->run(weights.data(),input.data(),result.data(),rows,cols,stride,tokens))continue;
+                    bool valid=true;
+                    for(size_t j=0;j<result.size();j++)
+                        if(!std::isfinite(result[j])||std::fabs(result[j]-reference[j])>0.003f+0.00003f*std::fabs(reference[j])){valid=false;break;}
+                    if(!valid)continue;
+                    auto start=std::chrono::steady_clock::now();
+                    for(int i=0;i<3;i++)if(!gpu->run(weights.data(),input.data(),result.data(),rows,cols,stride,tokens)){valid=false;break;}
+                    const double ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
+                    if(valid&&ms<best){best=ms;chosen=wg;}
+                }
+                gpu->cache.clear();gpu->cached=0;
+                if(!chosen)throw std::runtime_error("No numerically valid Vulkan workgroup");
+                return chosen;
+            };
+            gpu_single_wg=tune(1);gpu_batch_wg=tune(4);gpu->select_workgroup(gpu_single_wg);return 0;
         }
         if(mode==4||mode==6)return 0; // packed Q3 only; other types use native GGML
         if(mode==1){ort=std::make_unique<OrtProjection>();ort->init();}

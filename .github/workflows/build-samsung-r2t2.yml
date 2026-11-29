@@ -21,6 +21,7 @@ on:
       - 'samsung-r2t2/native_llama/packed_q3.h'
       - 'samsung-r2t2/native_llama/q3_vulkan.h'
       - 'samsung-r2t2/native_llama/q3_direct.comp'
+      - 'samsung-r2t2/scripts/compile_q3_vulkan.py'
       - 'samsung-r2t2/scripts/patch_llama_projection.py'
       - 'samsung-r2t2/scripts/generate_projection_kernels.py'
       - 'samsung-r2t2/native_onnx/**'
@@ -76,7 +77,7 @@ jobs:
           "$manager" --sdk_root="$sdk" "ndk;27.2.12479018"
           python3 scripts/prepare_android_libs.py
           sudo apt-get update
-          sudo apt-get install -y glslc glslang-tools libvulkan-dev spirv-headers espeak-ng ffmpeg
+          sudo apt-get install -y glslc glslang-tools spirv-tools libvulkan-dev spirv-headers espeak-ng ffmpeg
           # Tiny synthetic Mandarin calibration audio, not an additional ASR model.
           espeak-ng -v cmn -w /tmp/calibration1.wav '你好，今天天气很好。'
           espeak-ng -v cmn -w /tmp/calibration2.wav '我们一起学习中文。'
@@ -182,8 +183,7 @@ jobs:
           cmake --build /tmp/lc-mnn/android --target MNN -j 2
           cp native_llama/projection_backends.cpp native_llama/packed_q3.h /tmp/lc-llama/
           cp native_llama/q3_vulkan.h /tmp/lc-llama/
-          glslc --target-env=vulkan1.0 -O native_llama/q3_direct.comp -o /tmp/lc-llama/q3.spv
-          python3 -c 'import struct,pathlib; p=pathlib.Path("/tmp/lc-llama"); b=(p/"q3.spv").read_bytes(); (p/"q3_spv.h").write_text("#pragma once\n#include <cstdint>\nstatic const uint32_t lc_q3_spv[]={"+",".join(map(str,struct.unpack("<"+"I"*(len(b)//4),b)))+"};\n")'
+          python3 scripts/compile_q3_vulkan.py native_llama/q3_direct.comp /tmp/lc-llama/q3_spv.h
           cp native_llama/mobile_bridge.cpp native_llama/exports.map /tmp/lc-llama/
           cat >> /tmp/lc-llama/CMakeLists.txt <<'CMAKE'
           add_library(llama_bridge SHARED mobile_bridge.cpp projection_backends.cpp lc_tvm_kernel.c)

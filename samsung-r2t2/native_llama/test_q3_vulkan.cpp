@@ -9,6 +9,10 @@ int main(){
     std::mt19937 gen(713);
     std::uniform_int_distribution<int> bytes(0,255);
     std::uniform_real_distribution<float> values(-1,1);
+    unsigned tested=0;
+    for(unsigned wg:{32u,64u,128u}){
+    if(!gpu.select_workgroup(wg))continue;
+    ++tested;
     for(uint32_t cols:{256u,512u,2048u,6144u}){
         const uint32_t rows=67,stride=cols/256*110;
         std::vector<uint8_t>w(size_t(rows)*stride);
@@ -28,5 +32,7 @@ int main(){
         }
         gpu.cache.clear();gpu.cached=0;
     }
-    std::cout<<"4020 GPU projections match CPU reference; repeat dispatch exercised\n";
+    }
+    if(!tested)return 4;
+    std::cout<<4020*tested<<" GPU projections match CPU reference across "<<tested<<" workgroup sizes\n";
 }
