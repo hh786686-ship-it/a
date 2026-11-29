@@ -44,6 +44,9 @@ struct Engine {
     int chosen_threads=4,chosen_layers=0;
     std::atomic<int> thermal_status{-1};
     int applied_threads=0;
+    int cool_checks=0, speculative_cooldown=0;
+    double draft_gain=0.0, single_ms=0.0;
+    unsigned draft_trials=0;
     std::chrono::steady_clock::time_point last_thermal_check{};
     llama_batch token_batch{}, embedding_batch{};
     bool token_batch_allocated=false, embedding_batch_allocated=false;
@@ -186,7 +189,11 @@ struct Engine {
         if(now-last_thermal_check<std::chrono::seconds(2))return;
         last_thermal_check=now;
         thermal_status.store(temperature_status());
-        int n=thermal_status.load()>=3?std::max(1,chosen_threads/2):chosen_threads;
+        const int status=thermal_status.load();
+        int n=applied_threads>0?applied_threads:chosen_threads;
+        if(status>=3){cool_checks=0;n=std::max(1,chosen_threads/2);}
+        else if(status>=0&&status<=1){if(++cool_checks>=3){n=std::min(chosen_threads,n+1);cool_checks=0;}}
+        else cool_checks=0;
         if(n!=applied_threads){llama_set_n_threads(ctx,n,n);applied_threads=n;}
     }
     llama_token greedy(int row=-1){
@@ -251,25 +258,36 @@ struct Engine {
         for(int i=0;i<32;){
             const auto id=greedy();
             if(stop_token(id)){ended=true;break;}
-            const auto next=speculative&&i<31?draft_next(ids,id):-1;
+            const bool probe=speculative_cooldown==0;
+            if(speculative_cooldown>0)--speculative_cooldown;
+            const auto next=speculative&&probe&&i<31?draft_next(ids,id):-1;
             if(next>=0&&next<nv&&!stop_token(next)){
                 const int start=pos;
                 llama_token draft[]={id,next};
+                const auto draft_start=Clock::now();
                 batch(draft,nullptr,2,true,true);
                 ++draft_attempts;
                 const auto actual=greedy(0);
                 ids.push_back(id);++i;
                 if(actual==next){
-                    ++draft_accepted;ids.push_back(next);++i;continue;
+                    ++draft_accepted;ids.push_back(next);++i;
+                    const double gain=single_ms>0?2*single_ms-elapsed(draft_start):1;
+                    draft_gain=0.8*draft_gain+0.2*gain;
+                    if(++draft_trials>=4&&draft_gain<0)speculative_cooldown=24;
+                    continue;
                 }
                 if(!llama_memory_seq_rm(llama_get_memory(ctx),0,start+1,-1))
                     throw std::runtime_error("speculative KV rollback failed");
                 pos=start+1;
                 if(stop_token(actual)){ended=true;break;}
                 ids.push_back(actual);++i;batch(&actual,nullptr,1,true);
+                const double gain=single_ms>0?2*single_ms-elapsed(draft_start):-1;
+                draft_gain=0.8*draft_gain+0.2*gain;
+                if(++draft_trials>=4&&draft_gain<0)speculative_cooldown=24;
                 continue;
             }
-            ids.push_back(id);++i;batch(&id,nullptr,1,true);
+            ids.push_back(id);++i;const auto single_start=Clock::now();batch(&id,nullptr,1,true);
+            const double measured=elapsed(single_start);single_ms=single_ms>0?0.8*single_ms+0.2*measured:measured;
         }
         if(projection && lc_projection_calls()==projection_before)throw std::runtime_error("Selected projection backend did not execute");
         generate_ms=ms(generation_start);last_samples=enc.samples;
