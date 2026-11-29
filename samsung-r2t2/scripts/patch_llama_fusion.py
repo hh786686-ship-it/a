@@ -70,6 +70,34 @@ static void lc_fused_swiglu(ggml_tensor*dst,int ith,int nth,void*){
         for(int t=0;t<m;t++)out[size_t(t)*n+r]=(gate[t]/(1.f+std::exp(-gate[t])))*up[t];
     }
 }
+// Projection plus residual: write the final activation directly without
+// allocating a standalone down-projection output.
+static void lc_down_residual(ggml_tensor*dst,int ith,int nth,void*){
+    const auto*x=dst->src[0],*w=dst->src[1],*r=dst->src[2];
+    const int k=int(x->ne[0]),m=int(x->ne[1]),n=int(w->ne[1]);
+    const float*input=static_cast<const float*>(x->data);
+    const float*residual=static_cast<const float*>(r->data);
+    float*out=static_cast<float*>(dst->data);
+    int j=int(int64_t(n)*ith/nth),end=int(int64_t(n)*(ith+1)/nth);
+    if(m==1){
+        for(;j+4<=end;j+=4){
+            float v[4];
+            lc_q3::dot4(static_cast<const uint8_t*>(w->data)+size_t(j)*w->nb[1],w->nb[1],input,k,v);
+            for(int i=0;i<4;i++)out[j+i]=v[i]+residual[j+i];
+        }
+    }
+    for(;j<end;j++){
+        const auto*row=static_cast<const uint8_t*>(w->data)+size_t(j)*w->nb[1];
+        if(m>=4){
+            lc_q3::panel_dot(row,input,out+j,k,m,n);
+            for(int t=0;t<m;t++)out[size_t(t)*n+j]+=residual[size_t(t)*n+j];
+        }else for(int t=0;t<m;t++)out[size_t(t)*n+j]=lc_q3::dot(row,input+size_t(t)*k,k)+residual[size_t(t)*n+j];
+    }
+}
+static ggml_tensor* lc_join_residual(ggml_context*ctx,ggml_tensor*x,ggml_tensor*w,ggml_tensor*r){
+    ggml_tensor*args[]={x,w,r};
+    return ggml_custom_4d(ctx,GGML_TYPE_F32,w->ne[1],x->ne[1],1,1,args,3,lc_down_residual,GGML_N_TASKS_MAX,nullptr);
+}
 static ggml_tensor* lc_join_swiglu(ggml_context*ctx,ggml_tensor*x,ggml_tensor*g,ggml_tensor*u){
     ggml_tensor*args[]={x,g,u};
     return ggml_custom_4d(ctx,GGML_TYPE_F32,g->ne[1],x->ne[1],1,1,args,3,lc_fused_swiglu,GGML_N_TASKS_MAX,nullptr);
@@ -109,6 +137,7 @@ old="""        cur = build_ffn(cur,
                 LLM_FFN_SILU, LLM_FFN_PAR, il);"""
 assert s.count(old)==1
 s=s.replace(old,"""        const auto& f=model.layers[il];
+        bool lc_residual_done=false;
         if(lc_fusion_enabled() && !f.ffn_up_s && !f.ffn_gate_s && !f.ffn_down_s &&
            hparams.swiglu_clamp_shexp[il]<=1e-6f &&
            lc_weight_ok(f.ffn_up,cur) && lc_weight_ok(f.ffn_gate,cur) &&
@@ -116,7 +145,12 @@ s=s.replace(old,"""        const auto& f=model.layers[il];
             if(f.ffn_gate->type==GGML_TYPE_Q3_K && f.ffn_up->type==GGML_TYPE_Q3_K){
                 auto*activated=lc_join_swiglu(ctx0,cur,f.ffn_gate,f.ffn_up);
                 cb(activated,"lc_fused_gate_up_swiglu",il);
-                cur=build_lora_mm(f.ffn_down,activated);
+                if(f.ffn_down->type==GGML_TYPE_Q3_K && lc_weight_ok(f.ffn_down,activated) &&
+                   ggml_is_contiguous(ffn_inp) && ffn_inp->type==GGML_TYPE_F32 &&
+                   ffn_inp->ne[0]==f.ffn_down->ne[1] && ffn_inp->ne[1]==activated->ne[1]){
+                    cur=lc_join_residual(ctx0,activated,f.ffn_down,ffn_inp);
+                    lc_residual_done=true;
+                }else cur=build_lora_mm(f.ffn_down,activated);
             }else{
                 auto*joined=lc_join(ctx0,cur,f.ffn_gate,f.ffn_up);
                 auto*g=ggml_view_2d(ctx0,joined,f.ffn_gate->ne[1],n_tokens,joined->nb[1],0);
@@ -127,4 +161,5 @@ s=s.replace(old,"""        const auto& f=model.layers[il];
         }else{
 """+old+"""
         }""")
+s=s.replace('        cur = ggml_add(ctx0, cur, ffn_inp);','        if(!lc_residual_done) cur = ggml_add(ctx0, cur, ffn_inp);',1)
 p.write_text(s)

@@ -74,6 +74,8 @@ struct Engine {
     std::atomic<bool> decoding{false};
     std::vector<float> pcm,old_emb;
     std::vector<llama_token> head,tail,previous;
+    std::vector<llama_token> suffix_scratch,ids_scratch;
+    std::vector<float> snapshot_scratch;
     std::string current,published;
     ~Engine(){
         stop_pipeline(false);
@@ -261,8 +263,8 @@ struct Engine {
         }else pos=retained;
         if(frames>keep)batch(nullptr,e+size_t(keep)*dim,frames-keep,false);
         old_emb.assign(e,e+size_t(frames)*dim);
-        auto suffix=tail;
-        auto ids=previous;
+        auto&suffix=suffix_scratch;suffix.assign(tail.begin(),tail.end());
+        auto&ids=ids_scratch;ids.assign(previous.begin(),previous.end());
         // Reference R2T2 rollback: keep prior stable prefix, regenerate the
         // provisional tail. Keep two tokens to tolerate UTF-8 boundary changes.
         if(ids.size()>2)ids.resize(ids.size()-2);else ids.clear();

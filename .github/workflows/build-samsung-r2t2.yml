@@ -200,6 +200,8 @@ jobs:
           cat >> /tmp/lc-llama/CMakeLists.txt <<'CMAKE'
           add_library(llama_bridge SHARED mobile_bridge.cpp projection_backends.cpp lc_tvm_kernel.c)
           target_include_directories(llama_bridge PRIVATE /tmp/lc-ort-headers /tmp/lc-mnn/include)
+          # A16 Cortex-A76/A55 support ARMv8.2 dot product; match the GGML build.
+          target_compile_options(llama_bridge PRIVATE -march=armv8.2-a+dotprod)
           find_library(LC_MNN_LIBRARY MNN PATHS /tmp/lc-mnn/android /tmp/lc-mnn/android/lib NO_DEFAULT_PATH REQUIRED)
           target_link_libraries(llama_bridge PRIVATE llama dl log vulkan ${LC_MNN_LIBRARY})
           target_link_options(llama_bridge PRIVATE "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/exports.map" "-Wl,-Bsymbolic" "-Wl,--exclude-libs,ALL")

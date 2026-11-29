@@ -36,7 +36,7 @@ with tempfile.TemporaryDirectory() as d:
         raw=rng.integers(0,256,size=(4,k//256,110),dtype=np.uint8)
         raw[:,:,108:110]=rng.uniform(-.05,.05,(4,k//256)).astype('<f2').view(np.uint8).reshape(4,k//256,2)
         x=rng.normal(size=k).astype(np.float32);y=np.empty(4,np.float32)
-        tile(raw.ctypes.data_as(U),x.ctypes.data_as(F),y,k)
+        tile(raw.ctypes.data_as(U),x.ctypes.data_as(F),y.ctypes.data_as(F),k)
         ref=quants.dequantize(raw,GGMLQuantizationType.Q3_K).reshape(4,k)
         np.testing.assert_allclose(y,ref@x,rtol=2e-5,atol=3e-3)
     print("80 direct packed-Q3 dot products and four-row tiles match GGML reference")
