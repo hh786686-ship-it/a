@@ -10,6 +10,10 @@
 #include <vector>
 #define LC_EXPORT extern "C" __attribute__((visibility("default")))
 static thread_local std::string last_error;
+extern "C" int lc_projection_open(int,int);
+extern "C" void lc_projection_close();
+extern "C" const char* lc_projection_error();
+extern "C" unsigned long lc_projection_calls();
 using OpenAudio=void*(*)(const char*,int);
 using EncodeAudio=float*(*)(void*,const float*,int,int*,int*);
 using FreeAudio=void(*)(void*);
@@ -22,6 +26,7 @@ struct Engine {
     const llama_vocab *vocab=nullptr;
     int dim=0,nv=0,pos=0;
     bool started=false;
+    int projection=0;
     std::vector<float> pcm,old_emb;
     std::vector<llama_token> head,tail,previous;
     std::string current,published;
@@ -30,6 +35,7 @@ struct Engine {
         if(model)llama_model_free(model);
         if(audio&&free_audio)free_audio(audio);
         if(lib)dlclose(lib);
+        if(projection)lc_projection_close();
     }
     std::vector<llama_token> tokens(const std::string &s){
         int n=llama_tokenize(vocab,s.data(),int(s.size()),nullptr,0,false,true);
@@ -72,6 +78,7 @@ struct Engine {
                 b.logits[i]=logits&&(start+i==count-1);
             }
             int rc=llama_decode(ctx,b);llama_batch_free(b);
+            if(projection && *lc_projection_error())throw std::runtime_error(lc_projection_error());
             if(rc)throw std::runtime_error("llama decode failed: "+std::to_string(rc));
             pos+=n;
         }
@@ -82,6 +89,7 @@ struct Engine {
     }
     void recognize(bool final){
         if(pcm.empty())return;
+        const auto projection_before=lc_projection_calls();
         int frames=0,ed=0;
         std::unique_ptr<float,decltype(&std::free)> e(encode(audio,pcm.data(),int(pcm.size()),&frames,&ed),std::free);
         if(!e||frames<=0||ed!=dim)throw std::runtime_error("audio encoder failed");
@@ -111,6 +119,7 @@ struct Engine {
             if(part=="<|im_end|>"||part=="<|endoftext|>"||part.find('|')!=std::string::npos)break;
             ids.push_back(id);batch(&id,nullptr,1,true);
         }
+        if(projection && lc_projection_calls()==projection_before)throw std::runtime_error("Selected projection backend did not execute");
         previous=ids;current=decode_text(ids);
         if(final){if(current.rfind(published,0)==0)published=current;return;}
         if(ids.size()>2)ids.resize(ids.size()-2);else ids.clear();
@@ -131,6 +140,11 @@ LC_EXPORT void* lc_llama_open(const char* path,int threads,int gpu_layers){
         setenv("CRISP_AUDIO_WINDOWED_ATTN","1",1);
         e->audio=open(path,threads);if(!e->audio)throw std::runtime_error("Q3 audio open failed");
         llama_backend_init();
+        if(gpu_layers<0){
+            e->projection=-gpu_layers;
+            if(lc_projection_open(e->projection,threads))throw std::runtime_error(lc_projection_error());
+            gpu_layers=0;
+        }
         auto mp=llama_model_default_params();mp.n_gpu_layers=gpu_layers;
         e->model=llama_model_load_from_file(path,mp);
         if(!e->model)throw std::runtime_error("Q3 decoder open failed");
@@ -157,3 +171,4 @@ LC_EXPORT const char* lc_llama_finish(void*p){
     catch(const std::exception&ex){last_error=ex.what();return nullptr;}
 }
 LC_EXPORT void lc_llama_close(void*p){delete static_cast<Engine*>(p);}
+LC_EXPORT unsigned long lc_llama_projection_calls(){return lc_projection_calls();}
