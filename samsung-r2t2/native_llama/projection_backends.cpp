@@ -84,6 +84,7 @@ void multiply(const float*a,const float*b,float*c,int m,int n,int k){
 }
 }
 extern "C" int lc_projection_active(){return selected!=0;}
+extern "C" int lc_projection_q3_only(){return selected==4;}
 extern "C" const char* lc_projection_error(){return failure.c_str();}
 extern "C" unsigned long lc_projection_calls(){return calls.load();}
 extern "C" unsigned long lc_projection_packed_calls(){return packed_calls.load();}
@@ -108,7 +109,8 @@ extern "C" void lc_projection_close(){selected=0;ort.reset();failure.clear();}
 extern "C" int lc_projection_open(int mode,int nthreads){
     lc_projection_close();calls=0;packed_calls=0;runtime_calls=0;threads=std::max(1,nthreads);selected=mode;
     try{
-        if(mode<1||mode>3)throw std::runtime_error("Invalid backend");
+        if(mode<1||mode>4)throw std::runtime_error("Invalid backend");
+        if(mode==4)return 0; // packed Q3 only; other types use native GGML
         if(mode==1){ort=std::make_unique<OrtProjection>();ort->init();}
         // Fail closed if the selected runtime cannot execute a known matrix.
         float a[]={1,2,3,4,5,6}, b[]={1,0,1,0,1,0}, c[4]={};
