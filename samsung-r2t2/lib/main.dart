@@ -139,7 +139,7 @@ void recognitionWorker(SendPort parent) async {
           final enabled = ffi.DynamicLibrary.open('libcrispasr.so').lookupFunction<ffi.Int32 Function(), int Function()>('livechinese_onnx_nnapi_enabled');
           nnapiEnabled = enabled() == 1;
         }
-        session!.setMaxNewTokens(64);
+        session!.setMaxNewTokens(32);
         parent.send({'type': 'ready', 'kind': 0, 'nnapi': nnapiEnabled});
       } catch (e) {
         try { session?.close(); } catch (_) {}
@@ -185,7 +185,7 @@ void recognitionWorker(SendPort parent) async {
           // Decode each bounded PCM chunk directly, bypassing native streams.
           parent.send({'type': 'phase', 'run': run, 'phase': 'Direct transcription'});
           // Preserve a full recognition budget for the two-second context.
-          session!.setMaxNewTokens(64);
+          session!.setMaxNewTokens(32);
           final segments = session!.transcribe(pcm, language: 'zh');
           parent.send({'type': 'phase', 'run': run, 'phase': 'Formatting result'});
           try {
@@ -782,9 +782,9 @@ class _LiveCaptionsState extends State<LiveCaptions> {
           setState(() => _micLevel = math.sqrt(sum / (bytes.length ~/ 2)));
         }
         _pendingAudio.add(bytes);
-        if (_pendingAudio.length > 32000 * 30) {
+        if (_pendingAudio.length > 32000 * 8) {
           final queued = _pendingAudio.takeBytes();
-          final excess = queued.length - 32000 * 30;
+          final excess = queued.length - 32000 * 8;
           _skippedBytes += excess;
           _pendingAudio.add(Uint8List.sublistView(queued, excess));
           if (mounted) setState(() => _status = 'Recognition cannot keep up; 30-second queue exceeded, older audio skipped.');
