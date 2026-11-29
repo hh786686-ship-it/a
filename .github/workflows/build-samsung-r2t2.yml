@@ -18,6 +18,7 @@ on:
       - 'samsung-r2t2/scripts/patch_acoustic_graph_cache.py'
       - 'samsung-r2t2/scripts/patch_incremental_conv.py'
       - 'samsung-r2t2/scripts/patch_fixed_kv_graph.py'
+      - 'samsung-r2t2/scripts/patch_native_op_placement.py'
       - 'samsung-r2t2/native_llama/mobile_bridge.cpp'
       - 'samsung-r2t2/native_llama/exports.map'
       - 'samsung-r2t2/native_llama/projection_backends.cpp'
@@ -177,6 +178,7 @@ jobs:
           git -C /tmp/lc-llama checkout ad6c66839af3c5646fba8c6c2e2087a1e4e38948
           python3 scripts/patch_llama_direct_q3.py /tmp/lc-llama
           python3 scripts/patch_fixed_kv_graph.py /tmp/lc-llama
+          python3 scripts/patch_native_op_placement.py /tmp/lc-llama
           cp native_llama/packed_q3.h /tmp/lc-llama/src/models/
           python3 scripts/patch_llama_fusion.py /tmp/lc-llama
           python3 scripts/patch_llama_projection.py /tmp/lc-llama

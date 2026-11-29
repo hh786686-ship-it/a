@@ -407,23 +407,24 @@ LC_EXPORT void* lc_llama_open(const char* path,int threads,int gpu_layers){
         const bool full_gpu=gpu_layers==1018;
         const bool fixed_cpu=gpu_layers==1019;
         const bool fixed_gpu=gpu_layers==1020;
+        const bool native_ops=gpu_layers==1021;
         const bool fixed_graph=fixed_cpu||fixed_gpu;
         const bool full_resident=full_gpu||fixed_gpu;
-        e->speculative=speculative_stream||resident_stream||projection_auto||full_resident||fixed_cpu;
+        e->speculative=speculative_stream||resident_stream||projection_auto||full_resident||fixed_cpu||native_ops;
         const bool combined=gpu_layers==1007;
         const bool fused_repacked=gpu_layers==1012;
         const bool vulkan_stream=gpu_layers==1013;
         const bool sdot_stream=gpu_layers==1014;
-        const bool auto_layers=gpu_layers==1003||combined||resident_stream;
+        const bool auto_layers=gpu_layers==1003||combined||resident_stream||native_ops;
         const bool sdot=gpu_layers==1002||sdot_stream;
         const bool packed=gpu_layers==1008;
         const bool vulkan_q3=gpu_layers==1009||vulkan_stream;
         const bool fused_stream=gpu_layers==1010;
         const bool repacked_stream=gpu_layers==1011||fused_repacked;
-        e->adaptive=auto_layers||fused_repacked||vulkan_stream||sdot_stream||speculative_stream||projection_auto||full_resident||fixed_cpu;
+        e->adaptive=auto_layers||fused_repacked||vulkan_stream||sdot_stream||speculative_stream||projection_auto||full_resident||fixed_cpu||native_ops;
         const bool sampler_mode=gpu_layers==1004||combined||fused_repacked||vulkan_stream;
         const bool fusion=gpu_layers==1005||fused_stream||fused_repacked;
-        const bool mel=gpu_layers==1006||combined||fused_stream||repacked_stream||vulkan_stream||sdot_stream||speculative_stream||resident_stream||projection_auto||full_resident||fixed_cpu;
+        const bool mel=gpu_layers==1006||combined||fused_stream||repacked_stream||vulkan_stream||sdot_stream||speculative_stream||resident_stream||projection_auto||full_resident||fixed_cpu||native_ops;
         setenv("LIVECHINESE_Q3_FUSED",fusion?"1":"0",1);
         setenv("LIVECHINESE_INCREMENTAL_MEL",mel?"1":"0",1);
         setenv("LIVECHINESE_ACOUSTIC_GRAPH_CACHE",mel?"1":"0",1);
@@ -437,7 +438,7 @@ LC_EXPORT void* lc_llama_open(const char* path,int threads,int gpu_layers){
         if(projection_auto)gpu_layers=-7;
         if(auto_layers||(!fused_repacked&&!vulkan_stream&&sampler_mode))gpu_layers=0;
         if(full_resident)gpu_layers=999;
-        e->pipeline=gpu_layers==1001||combined||fused_stream||repacked_stream||vulkan_stream||sdot_stream||speculative_stream||resident_stream||projection_auto||full_resident||fixed_cpu;
+        e->pipeline=gpu_layers==1001||combined||fused_stream||repacked_stream||vulkan_stream||sdot_stream||speculative_stream||resident_stream||projection_auto||full_resident||fixed_cpu||native_ops;
         e->parallel_head=(gpu_layers==1000||e->pipeline) && threads>=4;
         if(gpu_layers==1000||gpu_layers==1001)gpu_layers=0;
         e->audio=open(path,e->parallel_head?threads/2:threads);if(!e->audio)throw std::runtime_error("Q3 audio open failed");
@@ -457,12 +458,17 @@ LC_EXPORT void* lc_llama_open(const char* path,int threads,int gpu_layers){
             if(lc_projection_open(e->projection,threads))throw std::runtime_error(lc_projection_error());
             gpu_layers=0;
         }
-        auto load=[&](int layers,int nthreads){
+        int loaded_layers=-1;
+        auto load=[&](int layers,int nthreads,int policy=0){
+            setenv("LIVECHINESE_NATIVE_OP_POLICY",std::to_string(policy).c_str(),1);
             if(e->ctx){llama_free(e->ctx);e->ctx=nullptr;}
-            if(e->model){llama_model_free(e->model);e->model=nullptr;}
-            auto mp=llama_model_default_params();mp.n_gpu_layers=layers;
-            e->model=llama_model_load_from_file(path,mp);
-            if(!e->model)return false;
+            if(!e->model||loaded_layers!=layers){
+                if(e->model){llama_model_free(e->model);e->model=nullptr;}
+                auto mp=llama_model_default_params();mp.n_gpu_layers=layers;
+                e->model=llama_model_load_from_file(path,mp);
+                if(!e->model){loaded_layers=-1;return false;}
+                loaded_layers=layers;
+            }
             auto cp=llama_context_default_params();cp.offload_kqv=layers>0;cp.op_offload=layers>0;cp.n_ctx=fixed_graph?512:1024;cp.n_batch=128;cp.n_threads=nthreads;cp.n_threads_batch=nthreads;cp.no_perf=false;
             e->ctx=llama_init_from_model(e->model,cp);return e->ctx!=nullptr;
         };
@@ -474,12 +480,14 @@ LC_EXPORT void* lc_llama_open(const char* path,int threads,int gpu_layers){
             int big=0;if(!caps.empty()){int peak=*std::max_element(caps.begin(),caps.end());for(int v:caps)if(v==peak)big++;}
             std::vector<int> counts={std::max(1,std::min(nthreads,big?big:2)),nthreads};
             std::sort(counts.begin(),counts.end());counts.erase(std::unique(counts.begin(),counts.end()),counts.end());
-            double best=std::numeric_limits<double>::infinity();int best_l=0,best_t=nthreads;
+            double best=std::numeric_limits<double>::infinity();int best_l=0,best_t=nthreads,best_policy=0;
             std::vector<llama_token> reference;
             // Sequential loads of the same GGUF; no second checkpoint or simultaneous models.
-            const std::vector<int> layer_options=resident_stream?std::vector<int>{0,1,2,4,6,8,12,16}:std::vector<int>{0,2,4};
+            const std::vector<int> layer_options=native_ops?std::vector<int>{0,2,4,8}:resident_stream?std::vector<int>{0,1,2,4,6,8,12,16}:std::vector<int>{0,2,4};
             for(int layers:layer_options){
-                if(!load(layers,nthreads))continue;
+                const std::vector<int> policies=native_ops&&layers>0?std::vector<int>{0,1,2,4,8,5,10}:std::vector<int>{0};
+                for(int policy:policies){
+                if(!load(layers,nthreads,policy))continue;
                 e->dim=llama_model_n_embd(e->model);
                 std::vector<float> emb(size_t(e->dim)*4,0.01f);
                 for(int n:counts){
@@ -498,11 +506,12 @@ LC_EXPORT void* lc_llama_open(const char* path,int threads,int gpu_layers){
                         double elapsed=Engine::elapsed(t);
                         if(signature.size()!=3)continue;
                         if(reference.empty()&&layers==0)reference=signature;
-                        if(signature==reference&&elapsed<best){best=elapsed;best_l=layers;best_t=n;}
+                        if(signature==reference&&elapsed<best){best=elapsed;best_l=layers;best_t=n;best_policy=policy;}
                     }catch(const std::exception&){}
                 }
             }
-            if(!std::isfinite(best)||!load(best_l,best_t))throw std::runtime_error("auto calibration failed");
+            }
+            if(!std::isfinite(best)||!load(best_l,best_t,best_policy))throw std::runtime_error("auto calibration failed");
             e->chosen_layers=best_l;e->chosen_threads=best_t;
         }else{
             if(!load(gpu_layers,nthreads))throw std::runtime_error("Q3 decoder/context open failed");

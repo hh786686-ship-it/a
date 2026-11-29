@@ -8,6 +8,7 @@ on:
       - 'samsung-r2t2/scripts/repack_q3_llama.py'
       - 'samsung-r2t2/scripts/patch_llama_direct_q3.py'
       - 'samsung-r2t2/scripts/patch_fixed_kv_graph.py'
+      - 'samsung-r2t2/scripts/patch_native_op_placement.py'
       - 'samsung-r2t2/scripts/patch_llama_fusion.py'
       - 'samsung-r2t2/scripts/benchmark_natural_mandarin.py'
       - 'samsung-r2t2/native_llama/**'
@@ -30,6 +31,7 @@ jobs:
           git -C /tmp/llama checkout ad6c66839af3c5646fba8c6c2e2087a1e4e38948
           python3 samsung-r2t2/scripts/patch_llama_direct_q3.py /tmp/llama
           python3 samsung-r2t2/scripts/patch_fixed_kv_graph.py /tmp/llama
+          python3 samsung-r2t2/scripts/patch_native_op_placement.py /tmp/llama
           cp samsung-r2t2/native_llama/packed_q3.h /tmp/llama/src/models/
           python3 samsung-r2t2/scripts/patch_llama_fusion.py /tmp/llama
           cmake -S /tmp/llama -B /tmp/llama/build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TOOLS=OFF -DLLAMA_BUILD_SERVER=OFF -DGGML_CUDA=OFF -DGGML_VULKAN=OFF
@@ -61,6 +63,9 @@ jobs:
           c++ -O2 samsung-r2t2/native_llama/hybrid_decoder.cpp -I/tmp/llama/include -I/tmp/llama/ggml/include -L/tmp/llama/build/bin -Wl,-rpath,/tmp/llama/build/bin -l:libllama.so.0 -o /tmp/hybrid-decoder
           time /tmp/encoder /tmp/original.gguf /tmp/mandarin.pcm /tmp/embeddings.bin
           python3 samsung-r2t2/scripts/benchmark_q3_transcript.py --engine llama-cpu --pcm /tmp/mandarin.pcm --transcript /tmp/transcript.txt -- env LD_LIBRARY_PATH=/tmp/llama/build/bin /tmp/hybrid-decoder /tmp/original.gguf /tmp/embeddings.bin /tmp/transcript.txt
+          env LIVECHINESE_FIXED_KV_GRAPH=1 LD_LIBRARY_PATH=/tmp/llama/build/bin /tmp/hybrid-decoder /tmp/original.gguf /tmp/embeddings.bin /tmp/fixed-kv.txt
+          cmp /tmp/transcript.txt /tmp/fixed-kv.txt
+          echo 'Fixed KV graph transcript matches standard decoder on synthetic clip'
           cat /tmp/transcript.txt
           python3 - <<'PY'
           import pathlib,re
