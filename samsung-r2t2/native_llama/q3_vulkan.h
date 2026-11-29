@@ -19,6 +19,9 @@ struct Runtime {
  VkDescriptorSetLayout layout{}; VkPipelineLayout pl{}; VkPipeline pipeline{};
  std::vector<std::pair<unsigned,VkPipeline>> pipelines;
  unsigned workgroup=0;
+ VkDeviceSize host_alignment=0;
+ PFN_vkGetMemoryHostPointerPropertiesEXT host_properties=nullptr;
+ uint64_t imported_inputs=0,imported_outputs=0;
  VkDescriptorPool pool{}; VkDescriptorSet set{}; VkCommandPool cp{}; VkCommandBuffer cmd{}; VkFence fence{};
  VkPhysicalDeviceMemoryProperties mem{}; VkPhysicalDeviceProperties props{};
  struct Buffer {
@@ -46,6 +49,30 @@ struct Runtime {
   VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};ai.allocationSize=req.size;ai.memoryTypeIndex=type;
   check(vkAllocateMemory(device,&ai,nullptr,&b->memory));check(vkBindBufferMemory(device,b->buf,b->memory,0));check(vkMapMemory(device,b->memory,0,n,0,&b->map));return b;
  }
+ // Import only a caller-owned, aligned CPU allocation of verified length.
+ // Never import arbitrary unaligned tensor views or claim a copied buffer is zero-copy.
+ std::unique_ptr<Buffer> import_host(void*ptr,size_t n,size_t span){
+  if(!host_properties||!host_alignment||!ptr||!n||n>span||uintptr_t(ptr)%host_alignment)return {};
+  auto b=std::make_unique<Buffer>();b->dev=device;b->bytes=n;
+  VkExternalMemoryBufferCreateInfo external{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO};
+  external.handleTypes=VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+  VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};bi.pNext=&external;bi.size=n;bi.usage=VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;bi.sharingMode=VK_SHARING_MODE_EXCLUSIVE;
+  if(vkCreateBuffer(device,&bi,nullptr,&b->buf)!=VK_SUCCESS)return {};
+  VkMemoryRequirements req{};vkGetBufferMemoryRequirements(device,b->buf,&req);
+  if(req.size>span||req.size%host_alignment)return {};
+  VkMemoryHostPointerPropertiesEXT hp{VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
+  if(host_properties(device,VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,ptr,&hp)!=VK_SUCCESS)return {};
+  uint32_t type=UINT32_MAX;const uint32_t allowed=req.memoryTypeBits&hp.memoryTypeBits;
+  for(uint32_t i=0;i<mem.memoryTypeCount;i++)if((allowed&(1u<<i))&&
+   (mem.memoryTypes[i].propertyFlags&(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))==(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)){type=i;break;}
+  if(type==UINT32_MAX)return {};
+  VkImportMemoryHostPointerInfoEXT import{VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT};
+  import.handleType=VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;import.pHostPointer=ptr;
+  VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};ai.pNext=&import;ai.allocationSize=req.size;ai.memoryTypeIndex=type;
+  if(vkAllocateMemory(device,&ai,nullptr,&b->memory)!=VK_SUCCESS)return {};
+  if(vkBindBufferMemory(device,b->buf,b->memory,0)!=VK_SUCCESS)return {};
+  return b;
+ }
  void init(){
   VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};app.apiVersion=VK_API_VERSION_1_0;
   auto version=reinterpret_cast<PFN_vkEnumerateInstanceVersion>(vkGetInstanceProcAddr(nullptr,"vkEnumerateInstanceVersion"));
@@ -59,7 +86,36 @@ struct Runtime {
   vkGetPhysicalDeviceMemoryProperties(physical,&mem);vkGetPhysicalDeviceProperties(physical,&props);
   if(props.limits.maxComputeWorkGroupInvocations<32||props.limits.maxComputeWorkGroupSize[0]<32)throw std::runtime_error("Unsupported workgroup");
   float priority=1;VkDeviceQueueCreateInfo qi{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};qi.queueFamilyIndex=family;qi.queueCount=1;qi.pQueuePriorities=&priority;
-  VkDeviceCreateInfo di{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};di.queueCreateInfoCount=1;di.pQueueCreateInfos=&qi;check(vkCreateDevice(physical,&di,nullptr,&device));vkGetDeviceQueue(device,family,0,&queue);
+  VkDeviceCreateInfo di{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};di.queueCreateInfoCount=1;di.pQueueCreateInfos=&qi;
+  const char*host_ext=VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME;
+  if(app.apiVersion>=VK_API_VERSION_1_1&&props.apiVersion>=VK_API_VERSION_1_1){
+   uint32_t ext_count=0;
+   if(vkEnumerateDeviceExtensionProperties(physical,nullptr,&ext_count,nullptr)==VK_SUCCESS){
+    std::vector<VkExtensionProperties> exts(ext_count);
+    if(vkEnumerateDeviceExtensionProperties(physical,nullptr,&ext_count,exts.data())==VK_SUCCESS&&
+       std::any_of(exts.begin(),exts.end(),[&](const auto&e){return std::strcmp(e.extensionName,host_ext)==0;})){
+     auto properties2=reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(vkGetInstanceProcAddr(instance,"vkGetPhysicalDeviceProperties2"));
+     auto external_props=reinterpret_cast<PFN_vkGetPhysicalDeviceExternalBufferProperties>(vkGetInstanceProcAddr(instance,"vkGetPhysicalDeviceExternalBufferProperties"));
+     if(properties2&&external_props){
+      VkPhysicalDeviceExternalBufferInfo info{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO};
+      info.usage=VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;info.handleType=VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+      VkExternalBufferProperties ep{VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES};external_props(physical,&info,&ep);
+      const auto flags=ep.externalMemoryProperties.externalMemoryFeatures;
+      if((flags&VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT)&&!(flags&VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT)){
+       VkPhysicalDeviceExternalMemoryHostPropertiesEXT hp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT};
+       VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};p2.pNext=&hp;properties2(physical,&p2);
+       host_alignment=hp.minImportedHostPointerAlignment;
+       if(host_alignment){di.enabledExtensionCount=1;di.ppEnabledExtensionNames=&host_ext;}
+      }
+     }
+    }
+   }
+  }
+  VkResult created=vkCreateDevice(physical,&di,nullptr,&device);
+  if(created!=VK_SUCCESS&&di.enabledExtensionCount){host_alignment=0;di.enabledExtensionCount=0;di.ppEnabledExtensionNames=nullptr;created=vkCreateDevice(physical,&di,nullptr,&device);}
+  check(created);vkGetDeviceQueue(device,family,0,&queue);
+  if(host_alignment)host_properties=reinterpret_cast<PFN_vkGetMemoryHostPointerPropertiesEXT>(vkGetDeviceProcAddr(device,"vkGetMemoryHostPointerPropertiesEXT"));
+  if(!host_properties)host_alignment=0;
   VkDescriptorSetLayoutBinding bindings[3]{};for(uint32_t i=0;i<3;i++){bindings[i].binding=i;bindings[i].descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;bindings[i].descriptorCount=1;bindings[i].stageFlags=VK_SHADER_STAGE_COMPUTE_BIT;}
   VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};li.bindingCount=3;li.pBindings=bindings;check(vkCreateDescriptorSetLayout(device,&li,nullptr,&layout));
   VkPushConstantRange range{VK_SHADER_STAGE_COMPUTE_BIT,0,16};VkPipelineLayoutCreateInfo pi{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};pi.setLayoutCount=1;pi.pSetLayouts=&layout;pi.pushConstantRangeCount=1;pi.pPushConstantRanges=&range;check(vkCreatePipelineLayout(device,&pi,nullptr,&pl));
@@ -97,7 +153,7 @@ struct Runtime {
   for(const auto &p:pipelines)if(p.first==wg){pipeline=p.second;workgroup=wg;return true;}
   return false;
  }
- bool run(const void* weights,const float* x,float* y,uint32_t rows,uint32_t cols,uint32_t stride,uint32_t tokens=1){
+ bool run(const void* weights,const float* x,float* y,uint32_t rows,uint32_t cols,uint32_t stride,uint32_t tokens=1,size_t x_span=0,size_t y_span=0){
   size_t bytes=size_t(rows)*stride,padded=(bytes+3)&~size_t(3);
   if(!rows||!cols||!tokens||cols%256||rows>props.limits.maxComputeWorkGroupCount[0]||tokens>props.limits.maxComputeWorkGroupCount[1]||padded>limit||padded>props.limits.maxStorageBufferRange||size_t(cols)*tokens*4>props.limits.maxStorageBufferRange||size_t(rows)*tokens*4>props.limits.maxStorageBufferRange)return false;
   auto it=std::find_if(cache.begin(),cache.end(),[&](const Entry&e){return e.key==weights&&e.bytes==bytes;});
@@ -107,19 +163,26 @@ struct Runtime {
    if(cached+padded>limit){
     if(!staging||staging->bytes<padded)staging=alloc(padded);
     std::memcpy(staging->map,weights,bytes);std::memset(static_cast<char*>(staging->map)+bytes,0,padded-bytes);
-    return dispatch(*staging,padded,x,y,rows,cols,stride,tokens);
+    return dispatch(*staging,padded,x,y,rows,cols,stride,tokens,x_span,y_span);
    }
    auto b=alloc(padded);std::memcpy(b->map,weights,bytes);std::memset(static_cast<char*>(b->map)+bytes,0,padded-bytes);cached+=padded;
    cache.push_back({weights,bytes,std::move(b)});it=cache.end()-1;
   }
   // Frequently reused matrices stay mapped; no per-token weight upload on hits.
-  return dispatch(*it->buffer,padded,x,y,rows,cols,stride,tokens);
+  return dispatch(*it->buffer,padded,x,y,rows,cols,stride,tokens,x_span,y_span);
  }
- bool dispatch(Buffer&w,size_t padded,const float*x,float*y,uint32_t rows,uint32_t cols,uint32_t stride,uint32_t tokens){
-  if(!in||in->bytes<size_t(cols)*tokens*4)in=alloc(size_t(cols)*tokens*4);
-  if(!out||out->bytes<size_t(rows)*tokens*4)out=alloc(size_t(rows)*tokens*4);
-  std::memcpy(in->map,x,size_t(cols)*tokens*4);
-  VkDescriptorBufferInfo infos[3]={{w.buf,0,padded},{in->buf,0,size_t(cols)*tokens*4},{out->buf,0,size_t(rows)*tokens*4}};
+ bool dispatch(Buffer&w,size_t padded,const float*x,float*y,uint32_t rows,uint32_t cols,uint32_t stride,uint32_t tokens,size_t x_span,size_t y_span){
+  const size_t x_bytes=size_t(cols)*tokens*4,y_bytes=size_t(rows)*tokens*4;
+  const uintptr_t xp=uintptr_t(x),yp=uintptr_t(y);
+  // Do not create overlapping external memory imports.
+  if((xp<=yp&&yp-xp<x_span)||(yp<=xp&&xp-yp<y_span)){x_span=0;y_span=0;}
+  auto shared_in=import_host(const_cast<float*>(x),x_bytes,x_span);
+  auto shared_out=import_host(y,y_bytes,y_span);
+  if(!shared_in){if(!in||in->bytes<x_bytes)in=alloc(x_bytes);std::memcpy(in->map,x,x_bytes);}
+  if(!shared_out){if(!out||out->bytes<y_bytes)out=alloc(y_bytes);}
+  const auto input_buffer=shared_in?shared_in->buf:in->buf;
+  const auto output_buffer=shared_out?shared_out->buf:out->buf;
+  VkDescriptorBufferInfo infos[3]={{w.buf,0,padded},{input_buffer,0,x_bytes},{output_buffer,0,y_bytes}};
   VkWriteDescriptorSet writes[3]{};for(uint32_t i=0;i<3;i++){writes[i].sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;writes[i].dstSet=set;writes[i].dstBinding=i;writes[i].descriptorCount=1;writes[i].descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;writes[i].pBufferInfo=&infos[i];}vkUpdateDescriptorSets(device,3,writes,0,nullptr);
   check(vkResetCommandBuffer(cmd,0));VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};begin.flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;check(vkBeginCommandBuffer(cmd,&begin));
   vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,pipeline);vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,pl,0,1,&set,0,nullptr);
@@ -127,7 +190,9 @@ struct Runtime {
   VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};barrier.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT;barrier.dstAccessMask=VK_ACCESS_HOST_READ_BIT;
   vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,1,&barrier,0,nullptr,0,nullptr);
   check(vkEndCommandBuffer(cmd));check(vkResetFences(device,1,&fence));VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};submit.commandBufferCount=1;submit.pCommandBuffers=&cmd;
-  check(vkQueueSubmit(queue,1,&submit,fence));check(vkWaitForFences(device,1,&fence,VK_TRUE,UINT64_MAX));std::memcpy(y,out->map,size_t(rows)*tokens*4);return true;
+  check(vkQueueSubmit(queue,1,&submit,fence));check(vkWaitForFences(device,1,&fence,VK_TRUE,UINT64_MAX));if(shared_in)++imported_inputs;
+  if(shared_out)++imported_outputs;else std::memcpy(y,out->map,y_bytes);
+  return true;
  }
 };
 }

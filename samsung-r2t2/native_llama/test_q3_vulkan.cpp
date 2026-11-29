@@ -4,6 +4,8 @@
 #include <iostream>
 #include <cmath>
 #include <vector>
+#include <cstdlib>
+#include <memory>
 int main(){
     lc_vk::Runtime gpu;gpu.init();
     std::mt19937 gen(713);
@@ -34,5 +36,20 @@ int main(){
     }
     }
     if(!tested)return 4;
+    if(gpu.host_alignment){
+        const size_t align=std::max(size_t(gpu.host_alignment),size_t(64));
+        const size_t count=std::max(size_t(1024),align/sizeof(float));
+        void* ip=nullptr;void*op=nullptr;
+        if(posix_memalign(&ip,align,count*4)||posix_memalign(&op,align,count*4)){std::free(ip);std::free(op);return 5;}
+        std::unique_ptr<void,decltype(&std::free)> ib(ip,std::free),ob(op,std::free);
+        auto*x=static_cast<float*>(ip);auto*y=static_cast<float*>(op);
+        std::vector<uint8_t>w(110*1024,0x91);
+        for(size_t i=0;i<w.size();i+=110){w[i+108]=0;w[i+109]=0x24;}
+        for(size_t i=0;i<count;i++)x[i]=values(gen);
+        if(!gpu.run(w.data(),x,y,1024,256,110,1,count*4,count*4))return 6;
+        for(int r=0;r<1024;r++){float ref=lc_q3::dot(w.data()+size_t(r)*110,x,256);if(!std::isfinite(y[r])||std::fabs(y[r]-ref)>0.003f+0.00003f*std::fabs(ref))return 7;}
+        gpu.cache.clear();gpu.cached=0;
+    }
+    std::cout<<"External host memory imports: input="<<gpu.imported_inputs<<" output="<<gpu.imported_outputs<<" (zero means copied fallback)\n";
     std::cout<<4020*tested<<" GPU projections match CPU reference across "<<tested<<" workgroup sizes\n";
 }

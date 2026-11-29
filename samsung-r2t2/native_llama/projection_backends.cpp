@@ -1,4 +1,5 @@
 #include "ggml.h"
+#include "ggml-backend.h"
 #include "packed_q3.h"
 #include "q3_vulkan.h"
 #include "onnxruntime_c_api.h"
@@ -154,12 +155,22 @@ extern "C" void lc_projection_plan_end(const ggml_tensor*w,const ggml_tensor*x,c
     }catch(const std::exception&){gpu.reset();}
 }
 extern "C" int lc_projection_gpu_succeeded(){return gpu_succeeded.load()?1:0;}
+// Only import memory from a host GGML buffer, and never extend beyond the
+// tensor or its backing allocation. Ineligible tensors use the copy path.
+static size_t lc_host_span(const ggml_tensor*t){
+    if(!t||!t->buffer||!t->data||!ggml_backend_buffer_is_host(t->buffer))return 0;
+    const uintptr_t base=uintptr_t(ggml_backend_buffer_get_base(t->buffer));
+    const uintptr_t ptr=uintptr_t(t->data);
+    const size_t size=ggml_backend_buffer_get_size(t->buffer);
+    if(!base||ptr<base||ptr-base>=size)return 0;
+    return std::min(ggml_nbytes(t),size-size_t(ptr-base));
+}
 extern "C" int lc_projection_gpu_run(const ggml_tensor*w,const ggml_tensor*x,ggml_tensor*y){
     gpu_succeeded.store(false);
     if(!gpu||x->ne[1]<1||x->ne[1]>16)return 0;
     gpu->select_workgroup(x->ne[1]==1?gpu_single_wg:gpu_batch_wg);
     try{
-        if(gpu->run(w->data,static_cast<const float*>(x->data),static_cast<float*>(y->data),uint32_t(w->ne[1]),uint32_t(w->ne[0]),uint32_t(w->nb[1]),uint32_t(x->ne[1]))){gpu_succeeded.store(true);++calls;++packed_calls;++runtime_calls;return 1;}
+        if(gpu->run(w->data,static_cast<const float*>(x->data),static_cast<float*>(y->data),uint32_t(w->ne[1]),uint32_t(w->ne[0]),uint32_t(w->nb[1]),uint32_t(x->ne[1]),lc_host_span(x),lc_host_span(y))){gpu_succeeded.store(true);++calls;++packed_calls;++runtime_calls;return 1;}
     }catch(const std::exception&){gpu.reset();}
     return 0;
 }
