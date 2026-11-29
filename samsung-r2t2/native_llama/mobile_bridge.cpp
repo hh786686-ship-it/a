@@ -1,6 +1,7 @@
 #include "llama.h"
 #include "ggml-cpu.h"
 #include "ggml-backend.h"
+#include "device_perf.h"
 #include <sched.h>
 #include <algorithm>
 #include <future>
@@ -175,6 +176,8 @@ struct Engine {
         cpu_set_t allowed;CPU_ZERO(&allowed);
         if(sched_getaffinity(0,sizeof(allowed),&allowed))return;
         std::vector<std::pair<int,int>> ranked;
+        std::map<int,double> measured;
+        for(const auto&sample:lc_perf::probe())measured[sample.cpu]=sample.dot_ns+sample.large_ns*4;
         for(int i=0;i<std::min(int(GGML_MAX_N_THREADS),int(CPU_SETSIZE));i++){
             if(!CPU_ISSET(i,&allowed))continue;
             int cap=0;
@@ -186,7 +189,12 @@ struct Engine {
             ranked.emplace_back(cap,i);
         }
         if(ranked.empty())return;
-        std::sort(ranked.begin(),ranked.end(),[](auto a,auto b){return a.first>b.first;});
+        std::sort(ranked.begin(),ranked.end(),[&](auto a,auto b){
+            // Respect OS capacity first; use measured Q3 and memory latency within each cluster.
+            if(a.first!=b.first)return a.first>b.first;
+            if(measured.count(a.second)&&measured.count(b.second))return measured.at(a.second)<measured.at(b.second);
+            return a.second<b.second;
+        });
         int n=std::min(chosen_threads,int(ranked.size()));
         auto pp=ggml_threadpool_params_default(n);
         for(int j=0;j<n;j++)pp.cpumask[ranked[j].second]=true;
@@ -378,6 +386,7 @@ struct Engine {
          closing=false;cancelled=false;encoder_done=false;requested=0;encoded_samples=0;
          ready.reset();last_encoded.reset();snapshot.clear();pipeline_error.clear();overlaps=0;}
         encoder_thread=std::thread([this]{
+            lc_perf::Hint hint(180000000,adaptive);
             try{
                 while(true){
                     std::vector<float> input;
@@ -388,6 +397,7 @@ struct Engine {
                      input=pcm;}
                     if(decoding.load())++overlaps;
                     auto result=std::make_unique<Encoded>(encode_snapshot(input));
+                    hint.report(encoder_ms.load());
                     {std::lock_guard<std::mutex> lock(mutex);
                      if(cancelled)break;
                      encoded_samples=result->samples;ready=std::move(result);cv.notify_all();}
@@ -396,6 +406,7 @@ struct Engine {
             {std::lock_guard<std::mutex> lock(mutex);encoder_done=true;cv.notify_all();}
         });
         decoder_thread=std::thread([this]{
+            lc_perf::Hint hint(220000000,adaptive);
             try{
                 // The invariant text prefix may run while the first audio snapshot encodes.
                 if(pos==0){auto t=Clock::now();batch(head.data(),nullptr,int(head.size()),false);prefill_ms=elapsed(t);}
@@ -407,7 +418,9 @@ struct Engine {
                      if(!ready&&encoder_done)break;
                      enc=std::move(ready);}
                     decoding=true;prefill_ms=0;
+                    auto decode_start=Clock::now();
                     decode_encoded(*enc,false);
+                    hint.report(elapsed(decode_start));
                     decoding=false;
                     {std::lock_guard<std::mutex> lock(mutex);
                      last_encoded=std::move(enc);snapshot=published;}
@@ -442,6 +455,11 @@ struct Engine {
     }
 
 };
+LC_EXPORT const char* lc_llama_cpu_probe(){
+    static thread_local std::string report;
+    try{report=lc_perf::report();}catch(const std::exception&e){report=e.what();}
+    return report.c_str();
+}
 LC_EXPORT const char* lc_llama_error(){return last_error.c_str();}
 LC_EXPORT void* lc_llama_open(const char* path,int threads,int gpu_layers){
     try{

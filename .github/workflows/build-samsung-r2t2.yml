@@ -24,6 +24,7 @@ on:
       - 'samsung-r2t2/scripts/patch_native_op_placement.py'
       - 'samsung-r2t2/native_llama/mobile_bridge.cpp'
       - 'samsung-r2t2/native_llama/exports.map'
+      - 'samsung-r2t2/native_llama/device_perf.h'
       - 'samsung-r2t2/native_llama/projection_backends.cpp'
       - 'samsung-r2t2/native_llama/packed_q3.h'
       - 'samsung-r2t2/native_llama/q3_vulkan.h'
@@ -198,7 +199,7 @@ jobs:
           cp native_llama/projection_backends.cpp native_llama/packed_q3.h /tmp/lc-llama/
           cp native_llama/q3_vulkan.h native_llama/nnapi_projection.h /tmp/lc-llama/
           python3 scripts/compile_q3_vulkan.py native_llama/q3_direct.comp /tmp/lc-llama/q3_spv.h
-          cp native_llama/mobile_bridge.cpp native_llama/exports.map /tmp/lc-llama/
+          cp native_llama/mobile_bridge.cpp native_llama/device_perf.h native_llama/exports.map /tmp/lc-llama/
           cat >> /tmp/lc-llama/CMakeLists.txt <<'CMAKE'
           add_library(llama_bridge SHARED mobile_bridge.cpp projection_backends.cpp lc_tvm_kernel.c)
           target_include_directories(llama_bridge PRIVATE /tmp/lc-ort-headers /tmp/lc-mnn/include)

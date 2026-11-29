@@ -34,6 +34,11 @@ const onnxBytes = 975387378; // LC_ONNX_BYTES
 const onnxHash = '66cbcd4c854d7acdd3eb9dfd49aa118c9748ab15f5ad39fb2e7ab3473ef31262'; // LC_ONNX_HASH
 
 String acceleratorProbe(List<String> paths) {
+  if(paths[0]=='cpu-profile'){
+    final lib=ffi.DynamicLibrary.open('libllama_bridge.so');
+    final probe=lib.lookupFunction<ffi.Pointer<Utf8> Function(),ffi.Pointer<Utf8> Function()>('lc_llama_cpu_probe');
+    return probe().toDartString();
+  }
   final lib = ffi.DynamicLibrary.open('libcrispasr.so');
   final probe = lib.lookupFunction<ffi.Pointer<Utf8> Function(ffi.Int32), ffi.Pointer<Utf8> Function(int)>('livechinese_nnapi_probe');
   final mode = const {'dense':1,'256':2,'512':3,'1024':4,'2048':5}[paths[0]];
@@ -723,6 +728,7 @@ class _LiveCaptionsState extends State<LiveCaptions> {
       content:const Text('Start with device detection. No large model is loaded. The dense test is optional and can trigger vendor driver faults.'),
       actions:[
         TextButton(onPressed:()=>Navigator.pop(ctx,'detect'),child:const Text('Detect devices')),
+        TextButton(onPressed:()=>Navigator.pop(ctx,'cpu-profile'),child:const Text('CPU/cache benchmark')),
         TextButton(onPressed:()=>Navigator.pop(ctx,'dense'),child:const Text('64 × 64')),
         for(final size in ['256','512','1024','2048']) TextButton(onPressed:()=>Navigator.pop(ctx,size),child:Text('$size × $size')),
         TextButton(onPressed:()=>Navigator.pop(ctx),child:const Text('Cancel')),
