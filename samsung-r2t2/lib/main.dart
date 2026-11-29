@@ -120,6 +120,21 @@ void recognitionWorker(SendPort parent) async {
     activeRun = -1;
   }
 
+  // The pipeline can finish a caption between microphone chunks. Publish
+  // completed native snapshots independently of the next audio arrival.
+  final captionPoll=Timer.periodic(const Duration(milliseconds: 100), (_) {
+    final engine=alternative;
+    if(activeRun<0||streamSamples==0||engine is! LlamaR2T2)return;
+    try {
+      final next=engine.poll();
+      if(next!=streamText){
+        streamText=next;
+        parent.send({'type':'cumulativeCaption','run':activeRun,'text':committedText+streamText});
+      }
+    } catch (_) {
+      // The next normal feed reports any native error through the worker.
+    }
+  });
   await for (final message in inbox) {
     if (message is Map && message['op'] == 'load') {
       closeStream();
@@ -271,6 +286,7 @@ void recognitionWorker(SendPort parent) async {
       break;
     }
   }
+  captionPoll.cancel();
   inbox.close();
 }
 
