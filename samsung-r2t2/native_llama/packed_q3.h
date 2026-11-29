@@ -52,4 +52,53 @@ inline float dot(const uint8_t*row,const float*x,int k){
     }
     return sum;
 }
+
+// Optional activation quantization; original Q3 weight bytes remain unchanged.
+struct Activation16 { int8_t q[16]; float d; };
+inline void quantize(const float*x,Activation16*out,int k){
+    for(int i=0;i<k/16;i++){
+        float a=0;for(int j=0;j<16;j++)a=std::fmax(a,std::fabs(x[i*16+j]));
+        out[i].d=a/127.f;
+        for(int j=0;j<16;j++)out[i].q[j]=a?int8_t(std::lround(x[i*16+j]/a*127.f)):0;
+    }
+}
+inline int code(const uint8_t*row,int i){
+    return ((row[32+(i/128)*32+i%32]>>(2*((i/32)%4)))&3)-4*(1-((row[i%32]>>(i/32))&1));
+}
+inline float dot_sdot(const uint8_t*row,const Activation16*x,int k){
+    float sum=0;
+    for(int base=0;base<k/256;base++,row+=110){
+        float d=half(uint16_t(row[108])|(uint16_t(row[109])<<8));
+        for(int g=0;g<16;g++){
+            int i=g*16;const auto&a=x[base*16+g];int total=0;
+#if defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
+            const uint8x16_t ql=vandq_u8(vshlq_u8(vld1q_u8(row+32+(i/128)*32+i%32),vdupq_n_s8(-2*((i/32)%4))),vdupq_n_u8(3));
+            const uint8x16_t qh=vandq_u8(vshlq_u8(vld1q_u8(row+i%32),vdupq_n_s8(-(i/32))),vdupq_n_u8(1));
+            const int8x16_t q=vreinterpretq_s8_u8(vsubq_u8(ql,vshlq_n_u8(veorq_u8(qh,vdupq_n_u8(1)),2)));
+            total=vaddvq_s32(vdotq_s32(vdupq_n_s32(0),q,vld1q_s8(a.q)));
+#else
+            for(int j=0;j<16;j++)total+=code(row,i+j)*a.q[j];
+#endif
+            sum+=float(total)*(d*scale(row,g)*a.d);
+        }
+    }
+    return sum;
+}
+// Unpack only a 16-weight panel once, then reuse it across input rows.
+inline void panel_dot(const uint8_t*row,const float*x,float*y,int k,int m,int stride){
+    for(int t=0;t<m;t++)y[t*stride]=0;
+    for(int base=0;base<k;base+=256,row+=110){
+        const float d=half(uint16_t(row[108])|(uint16_t(row[109])<<8));
+        for(int g=0;g<16;g++){
+            alignas(16) int8_t q[16];
+            for(int j=0;j<16;j++)q[j]=int8_t(code(row,g*16+j));
+            const float s=d*scale(row,g);
+            for(int t=0;t<m;t++){
+                const float*a=x+t*k+base+16*g;
+                float acc=0;for(int j=0;j<16;j++)acc+=a[j]*q[j];
+                y[t*stride]+=acc*s;
+            }
+        }
+    }
+}
 }

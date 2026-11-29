@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
 """Independent GGML reference comparison, no model download required."""
-import ctypes,pathlib,subprocess,tempfile
+import ctypes,pathlib,subprocess,tempfile,platform
 import numpy as np
 from gguf import quants,GGMLQuantizationType
 root=pathlib.Path(__file__).resolve().parent.parent/"native_llama"
 with tempfile.TemporaryDirectory() as d:
     d=pathlib.Path(d)
-    (d/"test.cpp").write_text('#include "packed_q3.h"\nextern "C" float test(const uint8_t*p,const float*x,int k){return lc_q3::dot(p,x,k);}\n')
-    subprocess.run(["c++","-std=c++17","-O3","-shared","-fPIC","-I",str(root),str(d/"test.cpp"),"-o",str(d/"test.so")],check=True)
+    (d/"test.cpp").write_text('#include "packed_q3.h"\nextern "C" float test(const uint8_t*p,const float*x,int k){return lc_q3::dot(p,x,k);}\n#include <vector>\nextern "C" float sdot(const uint8_t*p,const float*x,int k){std::vector<lc_q3::Activation16> a(k/16);lc_q3::quantize(x,a.data(),k);return lc_q3::dot_sdot(p,a.data(),k);}\nextern "C" void panel(const uint8_t*p,const float*x,float*y,int k,int m){lc_q3::panel_dot(p,x,y,k,m,1);}\n')
+    arch=["-march=armv8.2-a+dotprod"] if platform.machine()=="aarch64" else []
+    subprocess.run(["c++",*arch,"-std=c++17","-O3","-shared","-fPIC","-I",str(root),str(d/"test.cpp"),"-o",str(d/"test.so")],check=True)
     lib=ctypes.CDLL(str(d/"test.so"))
     fn=lib.test;U=ctypes.POINTER(ctypes.c_uint8);F=ctypes.POINTER(ctypes.c_float)
     fn.argtypes=[U,F,ctypes.c_int];fn.restype=ctypes.c_float
+    sd=lib.sdot;sd.argtypes=[U,F,ctypes.c_int];sd.restype=ctypes.c_float
+    panel=lib.panel;panel.argtypes=[U,F,F,ctypes.c_int,ctypes.c_int];panel.restype=None
     rng=np.random.default_rng(7)
     for k in (256,512,2048,6144):
         for _ in range(20):
@@ -20,4 +23,10 @@ with tempfile.TemporaryDirectory() as d:
             ref=quants.dequantize(raw,GGMLQuantizationType.Q3_K).reshape(-1)
             got=fn(raw.ctypes.data_as(U),x.ctypes.data_as(F),k)
             np.testing.assert_allclose(got,np.dot(ref,x),rtol=2e-5,atol=3e-3)
+            xx=rng.normal(size=(4,k)).astype(np.float32);yy=np.empty(4,np.float32)
+            panel(raw.ctypes.data_as(U),xx.ctypes.data_as(F),yy.ctypes.data_as(F),k,4)
+            np.testing.assert_allclose(yy,xx@ref,rtol=2e-5,atol=3e-3)
+            a=x.reshape(-1,16);s=np.max(np.abs(a),axis=1,keepdims=True)/127
+            reconstructed=(np.rint(a/np.maximum(s,1e-30))*s).reshape(-1)
+            np.testing.assert_allclose(sd(raw.ctypes.data_as(U),x.ctypes.data_as(F),k),np.dot(ref,reconstructed),rtol=2e-5,atol=3e-3)
     print("80 direct packed-Q3 dot products match GGML reference")

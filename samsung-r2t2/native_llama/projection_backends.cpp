@@ -7,6 +7,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <cstdlib>
 #include <dlfcn.h>
 #include <memory>
 #include <stdexcept>
@@ -91,9 +92,15 @@ extern "C" void lc_projection_packed_run(const ggml_tensor*w,const ggml_tensor*x
     const int k=int(w->ne[0]),n=int(w->ne[1]),m=int(x->ne[1]);
     const auto*src=static_cast<const float*>(x->data);auto*dst=static_cast<float*>(y->data);
     const int begin=int(int64_t(n)*ith/nth),end=int(int64_t(n)*(ith+1)/nth);
+    const char* opt=std::getenv("LIVECHINESE_Q3_SDOT");
+    const bool sdot=opt&&*opt=='1';
+    static thread_local std::vector<lc_q3::Activation16> qa;
+    if(sdot){qa.resize(size_t(m)*k/16);lc_q3::quantize(src,qa.data(),m*k);}
     for(int j=begin;j<end;j++){
         const auto*row=static_cast<const uint8_t*>(w->data)+size_t(j)*w->nb[1];
-        for(int i=0;i<m;i++)dst[size_t(i)*n+j]=lc_q3::dot(row,src+size_t(i)*k,k);
+        if(sdot){for(int i=0;i<m;i++)dst[size_t(i)*n+j]=lc_q3::dot_sdot(row,qa.data()+size_t(i)*k/16,k);}
+        else if(m>=4)lc_q3::panel_dot(row,src,dst+j,k,m,n);
+        else for(int i=0;i<m;i++)dst[size_t(i)*n+j]=lc_q3::dot(row,src+size_t(i)*k,k);
     }
     if(ith==0){++packed_calls;++calls;}
 }
