@@ -22,6 +22,9 @@ struct Runtime {
  VkDeviceSize host_alignment=0;
  PFN_vkGetMemoryHostPointerPropertiesEXT host_properties=nullptr;
  uint64_t imported_inputs=0,imported_outputs=0,buffer_serial=0,replays=0;
+ VkSemaphore timeline{};
+ PFN_vkWaitSemaphores wait_timeline=nullptr;
+ uint64_t timeline_value=0;
  struct Recorded {uint64_t weight,input,output;VkPipeline pipeline;uint32_t rows,cols,stride,tokens;VkCommandBuffer command;VkDescriptorSet descriptors;};
  std::vector<Recorded> recorded;
  static constexpr uint32_t replay_limit=96;
@@ -36,7 +39,7 @@ struct Runtime {
  std::unique_ptr<Buffer> in,out,staging;
  ~Runtime(){
   if(device){vkDeviceWaitIdle(device);cache.clear();in.reset();out.reset();staging.reset();
-   if(fence)vkDestroyFence(device,fence,nullptr);if(cp)vkDestroyCommandPool(device,cp,nullptr);
+   if(timeline)vkDestroySemaphore(device,timeline,nullptr);if(fence)vkDestroyFence(device,fence,nullptr);if(cp)vkDestroyCommandPool(device,cp,nullptr);
    if(pool)vkDestroyDescriptorPool(device,pool,nullptr);for(auto &p:pipelines)if(p.second)vkDestroyPipeline(device,p.second,nullptr);
    if(pl)vkDestroyPipelineLayout(device,pl,nullptr);if(layout)vkDestroyDescriptorSetLayout(device,layout,nullptr);
    vkDestroyDevice(device,nullptr);}
@@ -79,7 +82,7 @@ struct Runtime {
  void init(){
   VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};app.apiVersion=VK_API_VERSION_1_0;
   auto version=reinterpret_cast<PFN_vkEnumerateInstanceVersion>(vkGetInstanceProcAddr(nullptr,"vkEnumerateInstanceVersion"));
-  uint32_t api=VK_API_VERSION_1_0;if(version&&version(&api)==VK_SUCCESS&&api>=VK_API_VERSION_1_1)app.apiVersion=VK_API_VERSION_1_1;
+  uint32_t api=VK_API_VERSION_1_0;if(version&&version(&api)==VK_SUCCESS&&api>=VK_API_VERSION_1_1)app.apiVersion=api>=VK_API_VERSION_1_2?VK_API_VERSION_1_2:VK_API_VERSION_1_1;
   VkInstanceCreateInfo ii{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};ii.pApplicationInfo=&app;check(vkCreateInstance(&ii,nullptr,&instance));
   uint32_t count=0;check(vkEnumeratePhysicalDevices(instance,&count,nullptr));std::vector<VkPhysicalDevice> ds(count);check(vkEnumeratePhysicalDevices(instance,&count,ds.data()));
   uint32_t family=0;
@@ -114,11 +117,26 @@ struct Runtime {
     }
    }
   }
+  VkPhysicalDeviceTimelineSemaphoreFeatures tf{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES};
+  if(app.apiVersion>=VK_API_VERSION_1_2&&props.apiVersion>=VK_API_VERSION_1_2){
+   auto features2=reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2>(vkGetInstanceProcAddr(instance,"vkGetPhysicalDeviceFeatures2"));
+   if(features2){VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};f2.pNext=&tf;features2(physical,&f2);if(tf.timelineSemaphore)di.pNext=&tf;}
+  }
   VkResult created=vkCreateDevice(physical,&di,nullptr,&device);
-  if(created!=VK_SUCCESS&&di.enabledExtensionCount){host_alignment=0;di.enabledExtensionCount=0;di.ppEnabledExtensionNames=nullptr;created=vkCreateDevice(physical,&di,nullptr,&device);}
+  if(created!=VK_SUCCESS&&(di.enabledExtensionCount||di.pNext)){
+   host_alignment=0;di.enabledExtensionCount=0;di.ppEnabledExtensionNames=nullptr;di.pNext=nullptr;created=vkCreateDevice(physical,&di,nullptr,&device);
+  }
   check(created);vkGetDeviceQueue(device,family,0,&queue);
   if(host_alignment)host_properties=reinterpret_cast<PFN_vkGetMemoryHostPointerPropertiesEXT>(vkGetDeviceProcAddr(device,"vkGetMemoryHostPointerPropertiesEXT"));
   if(!host_properties)host_alignment=0;
+  if(di.pNext){
+   wait_timeline=reinterpret_cast<PFN_vkWaitSemaphores>(vkGetDeviceProcAddr(device,"vkWaitSemaphores"));
+   if(wait_timeline){
+    VkSemaphoreTypeCreateInfo type{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};type.semaphoreType=VK_SEMAPHORE_TYPE_TIMELINE;type.initialValue=0;
+    VkSemaphoreCreateInfo info{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};info.pNext=&type;
+    if(vkCreateSemaphore(device,&info,nullptr,&timeline)!=VK_SUCCESS)timeline=VK_NULL_HANDLE;
+   }
+  }
   VkDescriptorSetLayoutBinding bindings[3]{};for(uint32_t i=0;i<3;i++){bindings[i].binding=i;bindings[i].descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;bindings[i].descriptorCount=1;bindings[i].stageFlags=VK_SHADER_STAGE_COMPUTE_BIT;}
   VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};li.bindingCount=3;li.pBindings=bindings;check(vkCreateDescriptorSetLayout(device,&li,nullptr,&layout));
   VkPushConstantRange range{VK_SHADER_STAGE_COMPUTE_BIT,0,16};VkPipelineLayoutCreateInfo pi{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};pi.setLayoutCount=1;pi.pSetLayouts=&layout;pi.pushConstantRangeCount=1;pi.pPushConstantRanges=&range;check(vkCreatePipelineLayout(device,&pi,nullptr,&pl));
@@ -218,8 +236,18 @@ struct Runtime {
   VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};barrier.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT;barrier.dstAccessMask=VK_ACCESS_HOST_READ_BIT;
   vkCmdPipelineBarrier(command,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,1,&barrier,0,nullptr,0,nullptr);
   check(vkEndCommandBuffer(command));}
-  check(vkResetFences(device,1,&fence));VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};submit.commandBufferCount=1;submit.pCommandBuffers=&command;
-  check(vkQueueSubmit(queue,1,&submit,fence));check(vkWaitForFences(device,1,&fence,VK_TRUE,UINT64_MAX));if(shared_in)++imported_inputs;
+  VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};submit.commandBufferCount=1;submit.pCommandBuffers=&command;
+  if(timeline&&wait_timeline){
+   ++timeline_value;
+   VkTimelineSemaphoreSubmitInfo values{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};values.signalSemaphoreValueCount=1;values.pSignalSemaphoreValues=&timeline_value;
+   submit.pNext=&values;submit.signalSemaphoreCount=1;submit.pSignalSemaphores=&timeline;
+   check(vkQueueSubmit(queue,1,&submit,VK_NULL_HANDLE));
+   VkSemaphoreWaitInfo wait{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};wait.semaphoreCount=1;wait.pSemaphores=&timeline;wait.pValues=&timeline_value;
+   check(wait_timeline(device,&wait,UINT64_MAX));
+  }else{
+   check(vkResetFences(device,1,&fence));check(vkQueueSubmit(queue,1,&submit,fence));check(vkWaitForFences(device,1,&fence,VK_TRUE,UINT64_MAX));
+  }
+  if(shared_in)++imported_inputs;
   if(shared_out)++imported_outputs;else std::memcpy(y,out->map,y_bytes);
   return true;
  }

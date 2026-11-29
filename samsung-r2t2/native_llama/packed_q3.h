@@ -60,6 +60,19 @@ inline float dot(const uint8_t*row,const float*x,int k){
     return sum;
 }
 
+// Four-output tile: reuse each 256-value activation block while it is hot.
+inline void dot4(const uint8_t*rows,size_t row_stride,const float*x,int k,float*out){
+    float a=0,b=0,c=0,d=0;
+    for(int off=0;off<k;off+=256){
+        const auto*w=rows+size_t(off/256)*110;
+        prefetch_row(w,(k-off)/256);
+        a+=dot(w,x+off,256);
+        b+=dot(w+row_stride,x+off,256);
+        c+=dot(w+2*row_stride,x+off,256);
+        d+=dot(w+3*row_stride,x+off,256);
+    }
+    out[0]=a;out[1]=b;out[2]=c;out[3]=d;
+}
 // Optional activation quantization; original Q3 weight bytes remain unchanged.
 struct Activation16 { int8_t q[16]; float d; };
 inline void quantize(const float*x,Activation16*out,int k){

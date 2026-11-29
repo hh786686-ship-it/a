@@ -65,6 +65,7 @@ int main(){
         for(int r=0;r<1024;r++){float ref=lc_q3::dot(w.data()+size_t(r)*440,x,1024);if(!std::isfinite(y[r])||std::fabs(y[r]-ref)>0.003f+0.00003f*std::fabs(ref))return 7;}
         gpu.cache.clear();gpu.cached=0;
     }
+    std::cout<<"Timeline semaphore submissions: "<<gpu.timeline_value<<" (0 means fence fallback)\n";
     std::cout<<"External host memory imports: input="<<gpu.imported_inputs<<" output="<<gpu.imported_outputs<<" (zero means copied fallback)\n";
     std::cout<<4020*tested<<" GPU projections match CPU reference across "<<tested<<" workgroup sizes\n";
 }

@@ -96,7 +96,8 @@ struct Engine {
         result.resize(n);return result;
     }
     std::string piece(llama_token id){
-        std::vector<char> b(256);
+        static thread_local std::vector<char> b(256);
+        if(b.size()<256)b.resize(256);
         int n=llama_token_to_piece(vocab,id,b.data(),int(b.size()),0,true);
         if(n<0){b.resize(-n);n=llama_token_to_piece(vocab,id,b.data(),int(b.size()),0,true);}
         return n>0?std::string(b.data(),n):std::string();

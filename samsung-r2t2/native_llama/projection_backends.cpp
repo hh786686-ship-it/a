@@ -202,7 +202,11 @@ extern "C" void lc_projection_packed_run(const ggml_tensor*w,const ggml_tensor*x
     if(sdot&&!shared_quant_valid){qa.resize(size_t(m)*k/16);lc_q3::quantize(src,qa.data(),m*k);}
     const auto*quant=shared_quant_valid?shared_quant.data():qa.data();
     auto rp=(selected==6&&m==1&&!sdot)?get_repacked(w):std::shared_ptr<const Repacked>{};
-    for(int j=begin;j<end;j++){
+    int j=begin;
+    if(!sdot&&!rp&&m==1){
+        for(;j+4<=end;j+=4)lc_q3::dot4(static_cast<const uint8_t*>(w->data)+size_t(j)*w->nb[1],w->nb[1],src,k,dst+j);
+    }
+    for(;j<end;j++){
 #if defined(__GNUC__) || defined(__clang__)
         if(j+2<end)__builtin_prefetch(static_cast<const uint8_t*>(w->data)+size_t(j+2)*w->nb[1],0,1);
 #endif
