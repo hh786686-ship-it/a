@@ -28,5 +28,5 @@ jobs:
           cmake --build /tmp/llama/build --target llama -j 2
       - name: Verify embedding input and finite logits
         run: |
-          c++ -O2 samsung-r2t2/native_llama/decoder_probe.cpp -I/tmp/llama/include -I/tmp/llama/ggml/include -L/tmp/llama/build/bin -Wl,-rpath,/tmp/llama/build/bin -llama -o /tmp/decoder-probe
+          c++ -O2 samsung-r2t2/native_llama/decoder_probe.cpp -I/tmp/llama/include -I/tmp/llama/ggml/include -L/tmp/llama/build/bin -Wl,-rpath,/tmp/llama/build/bin -l:libllama.so.0 -o /tmp/decoder-probe
           LD_LIBRARY_PATH=/tmp/llama/build/bin /tmp/decoder-probe /tmp/decoder.gguf
