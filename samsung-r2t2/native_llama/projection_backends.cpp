@@ -1,0 +1,125 @@
+#include "ggml.h"
+#include "onnxruntime_c_api.h"
+#include "lc_gemm_model.h"
+#include <MNN/expr/ExprCreator.hpp>
+#include <algorithm>
+#include <atomic>
+#include <cstdint>
+#include <cstring>
+#include <dlfcn.h>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+extern "C" int lc_tvm_mm(const float*,const float*,float*,int,int,int);
+namespace {
+int selected=0,threads=4;
+std::atomic<unsigned long> calls{0};
+std::string failure;
+struct OrtProjection {
+    void *lib=nullptr;
+    const OrtApi *api=nullptr;
+    OrtEnv* env=nullptr;
+    OrtSession* session=nullptr;
+    OrtMemoryInfo* memory=nullptr;
+    void check(OrtStatus* status){
+        if(!status)return;
+        std::string error=api->GetErrorMessage(status);
+        api->ReleaseStatus(status);throw std::runtime_error(error);
+    }
+    ~OrtProjection(){
+        if(api){if(session)api->ReleaseSession(session);if(memory)api->ReleaseMemoryInfo(memory);if(env)api->ReleaseEnv(env);}
+        if(lib)dlclose(lib);
+    }
+    void init(){
+        lib=dlopen("libonnxruntime.so",RTLD_NOW|RTLD_LOCAL);
+        if(!lib)throw std::runtime_error("ONNX Runtime unavailable");
+        auto base=reinterpret_cast<const OrtApiBase*(*)()>(dlsym(lib,"OrtGetApiBase"));
+        if(!base||!(api=base()->GetApi(ORT_API_VERSION)))throw std::runtime_error("ORT API mismatch");
+        check(api->CreateEnv(ORT_LOGGING_LEVEL_WARNING,"Q3Decoder",&env));
+        OrtSessionOptions *opts=nullptr;check(api->CreateSessionOptions(&opts));
+        try{
+            check(api->SetIntraOpNumThreads(opts,threads));
+            check(api->SetInterOpNumThreads(opts,1));
+            check(api->SetSessionGraphOptimizationLevel(opts,ORT_ENABLE_ALL));
+            check(api->CreateSessionFromArray(env,lc_gemm_model,sizeof(lc_gemm_model),opts,&session));
+            check(api->CreateCpuMemoryInfo(OrtArenaAllocator,OrtMemTypeDefault,&memory));
+        }catch(...){api->ReleaseSessionOptions(opts);throw;}
+        api->ReleaseSessionOptions(opts);
+    }
+    void run(const float*a,const float*b,float*c,int m,int n,int k){
+        int64_t ashape[]={m,k},bshape[]={n,k},cshape[]={m,n};
+        OrtValue *av=nullptr,*bv=nullptr,*cv=nullptr;
+        auto clean=[&](){if(av)api->ReleaseValue(av);if(bv)api->ReleaseValue(bv);if(cv)api->ReleaseValue(cv);};
+        try{
+            check(api->CreateTensorWithDataAsOrtValue(memory,const_cast<float*>(a),size_t(m)*k*4,ashape,2,ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,&av));
+            check(api->CreateTensorWithDataAsOrtValue(memory,const_cast<float*>(b),size_t(n)*k*4,bshape,2,ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,&bv));
+            check(api->CreateTensorWithDataAsOrtValue(memory,c,size_t(m)*n*4,cshape,2,ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,&cv));
+            const char* in[]={"a","b"};const char*out[]={"y"};const OrtValue* values[]={av,bv};
+            check(api->Run(session,nullptr,in,values,2,out,1,&cv));
+        }catch(...){clean();throw;}
+        clean();
+    }
+};
+std::unique_ptr<OrtProjection> ort;
+void multiply(const float*a,const float*b,float*c,int m,int n,int k){
+    if(selected==1){ort->run(a,b,c,m,n,k);return;}
+    if(selected==2){
+        using namespace MNN::Express;
+        auto aa=_Const(a,{m,k},NCHW,halide_type_of<float>());
+        auto bb=_Const(b,{n,k},NCHW,halide_type_of<float>());
+        auto out=_MatMul(aa,bb,false,true);
+        auto data=out->readMap<float>();
+        if(!data)throw std::runtime_error("MNN projection failed");
+        std::memcpy(c,data,size_t(m)*n*4);return;
+    }
+    if(selected==3){
+        if(lc_tvm_mm(a,b,c,m,n,k))throw std::runtime_error("TVM projection failed");
+        return;
+    }
+    throw std::runtime_error("Invalid projection backend");
+}
+}
+extern "C" int lc_projection_active(){return selected!=0;}
+extern "C" const char* lc_projection_error(){return failure.c_str();}
+extern "C" unsigned long lc_projection_calls(){return calls.load();}
+extern "C" void lc_projection_close(){selected=0;ort.reset();failure.clear();}
+extern "C" int lc_projection_open(int mode,int nthreads){
+    lc_projection_close();calls=0;threads=std::max(1,nthreads);selected=mode;
+    try{
+        if(mode<1||mode>3)throw std::runtime_error("Invalid backend");
+        if(mode==1){ort=std::make_unique<OrtProjection>();ort->init();}
+        // Fail closed if the selected runtime cannot execute a known matrix.
+        float a[]={1,2,3,4,5,6}, b[]={1,0,1,0,1,0}, c[4]={};
+        multiply(a,b,c,2,2,3);
+        if(c[0]!=4||c[1]!=2||c[2]!=10||c[3]!=5)throw std::runtime_error("Projection self-test mismatch");
+        return 0;
+    }catch(const std::exception& e){failure=e.what();selected=0;ort.reset();return -1;}
+}
+extern "C" int lc_projection_run(const ggml_tensor*w,const ggml_tensor*x,ggml_tensor*y){
+    try{
+        if(!failure.empty())throw std::runtime_error(failure);
+        const int k=int(w->ne[0]),n=int(w->ne[1]),m=int(x->ne[1]);
+        const int tile=128;
+        std::vector<float> weights(size_t(tile)*k),output(size_t(m)*tile);
+        auto traits=ggml_get_type_traits(w->type);
+        auto src=static_cast<const float*>(x->data);
+        auto dst=static_cast<float*>(y->data);
+        for(int j=0;j<n;j+=tile){
+            const int rows=std::min(tile,n-j);
+            for(int r=0;r<rows;r++){
+                const auto* p=static_cast<const char*>(w->data)+size_t(j+r)*w->nb[1];
+                if(w->type==GGML_TYPE_F32)std::memcpy(weights.data()+size_t(r)*k,p,size_t(k)*4);
+                else traits->to_float(p,weights.data()+size_t(r)*k,k);
+            }
+            multiply(src,weights.data(),output.data(),m,rows,k);
+            for(int r=0;r<m;r++)std::memcpy(dst+size_t(r)*n+j,output.data()+size_t(r)*rows,size_t(rows)*4);
+        }
+        ++calls;return 0;
+    }catch(const std::exception& e){
+        failure=e.what();
+        std::memset(y->data,0,ggml_nbytes(y));
+        return -1;
+    }
+}

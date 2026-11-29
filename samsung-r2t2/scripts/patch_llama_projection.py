@@ -1,0 +1,33 @@
+#!/usr/bin/env python3
+"""Route eligible decoder projections to selected Android-native backend.
+Attention, KV state and normalization remain in llama.cpp; original GGUF
+weights are decoded in bounded tiles. No new checkpoint or requantization.
+"""
+import pathlib,sys
+p=pathlib.Path(sys.argv[1])/"ggml/src/ggml-cpu/ggml-cpu.c"
+s=p.read_text()
+marker="void ggml_compute_forward_mul_mat("
+assert s.count(marker)==1
+s=s.replace(marker,'''extern int lc_projection_active(void);
+extern int lc_projection_run(const struct ggml_tensor *,const struct ggml_tensor *,struct ggml_tensor *);
+'''+marker)
+start=s.index(marker)
+anchor="    const int32_t hint = ggml_get_op_params_i32(dst, 1);"
+at=s.index(anchor,start)
+s=s[:at]+'''    // All worker threads take the same branch. The selected backend owns
+    // the projection; its internal worker pool is independent of GGML's.
+    const struct ggml_type_traits * lc_traits = ggml_get_type_traits(src0->type);
+    if (lc_projection_active() && !params->use_ref &&
+        (src0->type == GGML_TYPE_F32 || lc_traits->to_float) &&
+        src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+        src0->ne[2] == 1 && src0->ne[3] == 1 &&
+        src1->ne[2] == 1 && src1->ne[3] == 1 &&
+        src0->ne[0] >= 256 && src0->ne[1] >= 64 &&
+        ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst)) {
+        if (params->ith == 0) lc_projection_run(src0,src1,dst);
+        ggml_barrier(params->threadpool);
+        return;
+    }
+
+'''+s[at:]
+p.write_text(s)
