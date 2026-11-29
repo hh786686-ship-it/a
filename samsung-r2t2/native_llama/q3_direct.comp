@@ -5,12 +5,12 @@ layout(local_size_x=64) in;
 layout(set=0,binding=0,std430) readonly buffer Weight { uint w[]; };
 layout(set=0,binding=1,std430) readonly buffer Input { float x[]; };
 layout(set=0,binding=2,std430) writeonly buffer Output { float y[]; };
-layout(push_constant) uniform Params { uint rows; uint cols; uint stride; } p;
+layout(push_constant) uniform Params { uint rows; uint cols; uint stride; uint tokens; } p;
 shared float accum[64];
 uint byte_at(uint i){return (w[i>>2u] >> ((i&3u)*8u))&255u;}
 void main(){
-    uint r=gl_WorkGroupID.x, t=gl_LocalInvocationID.x;
-    if(r>=p.rows)return;
+    uint r=gl_WorkGroupID.x, t=gl_LocalInvocationID.x, token=gl_WorkGroupID.y;
+    if(r>=p.rows||token>=p.tokens)return;
     float sum=0.0;
     for(uint block=0u;block<p.cols/256u;block++){
         uint base=r*p.stride+110u*block;
@@ -21,10 +21,10 @@ void main(){
             int lo=int((byte_at(base+32u+(i/128u)*32u+i%32u)>>(2u*((i/32u)%4u)))&3u);
             int hi=int((byte_at(base+i%32u)>>(i/32u))&1u);
             int sc=int(((byte_at(base+96u+g%8u)>>(4u*(g/8u)))&15u)|(((byte_at(base+104u+g%4u)>>(2u*(g/4u)))&3u)<<4u))-32;
-            sum+=x[block*256u+i]*float(lo-4*(1-hi))*(d*float(sc));
+            sum+=x[token*p.cols+block*256u+i]*float(lo-4*(1-hi))*(d*float(sc));
         }
     }
     accum[t]=sum;barrier();
     for(uint n=32u;n>0u;n>>=1u){if(t<n)accum[t]+=accum[t+n];barrier();}
-    if(t==0u)y[r]=accum[0];
+    if(t==0u)y[token*p.rows+r]=accum[0];
 }
