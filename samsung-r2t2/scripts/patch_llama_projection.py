@@ -9,6 +9,7 @@ s=p.read_text()
 marker="void ggml_compute_forward_mul_mat("
 assert s.count(marker)==1
 s=s.replace(marker,'''extern int lc_projection_active(void);
+extern int lc_projection_q3_only(void);
 extern int lc_projection_run(const struct ggml_tensor *,const struct ggml_tensor *,struct ggml_tensor *);
 extern void lc_projection_packed_run(const struct ggml_tensor *,const struct ggml_tensor *,struct ggml_tensor *,int,int);
 '''+marker)
@@ -19,6 +20,7 @@ s=s[:at]+'''    // All worker threads take the same branch. The selected backend
     // the projection; its internal worker pool is independent of GGML's.
     const struct ggml_type_traits * lc_traits = ggml_get_type_traits(src0->type);
     if (lc_projection_active() && !params->use_ref &&
+        (!lc_projection_q3_only() || src0->type == GGML_TYPE_Q3_K) &&
         (src0->type == GGML_TYPE_F32 || lc_traits->to_float) &&
         src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
         src0->ne[2] == 1 && src0->ne[3] == 1 &&
