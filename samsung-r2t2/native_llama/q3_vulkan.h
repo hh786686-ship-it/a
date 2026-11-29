@@ -48,6 +48,8 @@ struct Runtime {
  }
  void init(){
   VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};app.apiVersion=VK_API_VERSION_1_0;
+  auto version=reinterpret_cast<PFN_vkEnumerateInstanceVersion>(vkGetInstanceProcAddr(nullptr,"vkEnumerateInstanceVersion"));
+  uint32_t api=VK_API_VERSION_1_0;if(version&&version(&api)==VK_SUCCESS&&api>=VK_API_VERSION_1_1)app.apiVersion=VK_API_VERSION_1_1;
   VkInstanceCreateInfo ii{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};ii.pApplicationInfo=&app;check(vkCreateInstance(&ii,nullptr,&instance));
   uint32_t count=0;check(vkEnumeratePhysicalDevices(instance,&count,nullptr));std::vector<VkPhysicalDevice> ds(count);check(vkEnumeratePhysicalDevices(instance,&count,ds.data()));
   uint32_t family=0;
@@ -61,18 +63,28 @@ struct Runtime {
   VkDescriptorSetLayoutBinding bindings[3]{};for(uint32_t i=0;i<3;i++){bindings[i].binding=i;bindings[i].descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;bindings[i].descriptorCount=1;bindings[i].stageFlags=VK_SHADER_STAGE_COMPUTE_BIT;}
   VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};li.bindingCount=3;li.pBindings=bindings;check(vkCreateDescriptorSetLayout(device,&li,nullptr,&layout));
   VkPushConstantRange range{VK_SHADER_STAGE_COMPUTE_BIT,0,16};VkPipelineLayoutCreateInfo pi{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};pi.setLayoutCount=1;pi.pSetLayouts=&layout;pi.pushConstantRangeCount=1;pi.pPushConstantRanges=&range;check(vkCreatePipelineLayout(device,&pi,nullptr,&pl));
-  auto add_pipeline=[&](unsigned wg,const uint32_t*code,size_t size){
+  auto add_pipeline=[&](unsigned key,unsigned wg,const uint32_t*code,size_t size){
    if(wg>props.limits.maxComputeWorkGroupInvocations||wg>props.limits.maxComputeWorkGroupSize[0])return;
    VkShaderModuleCreateInfo si{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};si.codeSize=size;si.pCode=code;VkShaderModule shader{};
    if(vkCreateShaderModule(device,&si,nullptr,&shader)!=VK_SUCCESS)return;
    VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};ci.layout=pl;ci.stage.sType=VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;ci.stage.stage=VK_SHADER_STAGE_COMPUTE_BIT;ci.stage.module=shader;ci.stage.pName="main";
    VkPipeline candidate{};
    auto result=vkCreateComputePipelines(device,VK_NULL_HANDLE,1,&ci,nullptr,&candidate);vkDestroyShaderModule(device,shader,nullptr);
-   if(result==VK_SUCCESS)pipelines.emplace_back(wg,candidate);else if(candidate)vkDestroyPipeline(device,candidate,nullptr);
+   if(result==VK_SUCCESS)pipelines.emplace_back(key,candidate);else if(candidate)vkDestroyPipeline(device,candidate,nullptr);
   };
-  add_pipeline(32,lc_q3_spv_32,sizeof(lc_q3_spv_32));
-  add_pipeline(64,lc_q3_spv_64,sizeof(lc_q3_spv_64));
-  add_pipeline(128,lc_q3_spv_128,sizeof(lc_q3_spv_128));
+  add_pipeline(32,32,lc_q3_spv_32,sizeof(lc_q3_spv_32));
+  add_pipeline(64,64,lc_q3_spv_64,sizeof(lc_q3_spv_64));
+  add_pipeline(128,128,lc_q3_spv_128,sizeof(lc_q3_spv_128));
+  add_pipeline(164,64,lc_q3_spv_164,sizeof(lc_q3_spv_164));
+  if(app.apiVersion>=VK_API_VERSION_1_1&&props.apiVersion>=VK_API_VERSION_1_1){
+   auto properties2=reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(vkGetInstanceProcAddr(instance,"vkGetPhysicalDeviceProperties2"));
+   if(properties2){
+    VkPhysicalDeviceSubgroupProperties sub{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
+    VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};p2.pNext=&sub;properties2(physical,&p2);
+    if((sub.supportedStages&VK_SHADER_STAGE_COMPUTE_BIT)&&(sub.supportedOperations&VK_SUBGROUP_FEATURE_BASIC_BIT)&&(sub.supportedOperations&VK_SUBGROUP_FEATURE_ARITHMETIC_BIT))
+     add_pipeline(264,64,lc_q3_spv_264,sizeof(lc_q3_spv_264));
+   }
+  }
   if(pipelines.empty())throw std::runtime_error("No working Q3 Vulkan pipeline");
   if(!select_workgroup(64))select_workgroup(pipelines.front().first);
   VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,3};VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};dpi.maxSets=1;dpi.poolSizeCount=1;dpi.pPoolSizes=&ps;check(vkCreateDescriptorPool(device,&dpi,nullptr,&pool));

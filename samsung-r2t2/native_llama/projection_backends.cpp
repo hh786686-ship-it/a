@@ -206,7 +206,7 @@ extern "C" int lc_projection_open(int mode,int nthreads){
                 for(unsigned t=0;t<tokens;t++)for(unsigned j=0;j<rows;j++)
                     reference[t*rows+j]=lc_q3::dot(weights.data()+j*stride,input.data()+t*cols,cols);
                 double best=std::numeric_limits<double>::infinity();unsigned chosen=0;
-                for(unsigned wg:{32u,64u,128u}){
+                for(unsigned wg:{32u,64u,128u,164u,264u}){
                     if(!gpu->select_workgroup(wg))continue;
                     if(!gpu->run(weights.data(),input.data(),result.data(),rows,cols,stride,tokens))continue;
                     bool valid=true;

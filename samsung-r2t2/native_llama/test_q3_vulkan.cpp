@@ -10,7 +10,7 @@ int main(){
     std::uniform_int_distribution<int> bytes(0,255);
     std::uniform_real_distribution<float> values(-1,1);
     unsigned tested=0;
-    for(unsigned wg:{32u,64u,128u}){
+    for(unsigned wg:{32u,64u,128u,164u,264u}){
     if(!gpu.select_workgroup(wg))continue;
     ++tested;
     for(uint32_t cols:{256u,512u,2048u,6144u}){
