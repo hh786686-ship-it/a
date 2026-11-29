@@ -40,13 +40,14 @@ struct Engine {
     int dim=0,nv=0,pos=0;
     bool started=false;
     int projection=0;
-    bool parallel_head=false, pipeline=false, ended=false, adaptive=false;
+    bool parallel_head=false, pipeline=false, ended=false, adaptive=false, speculative=false;
     int chosen_threads=4,chosen_layers=0;
     std::atomic<int> thermal_status{-1};
     int applied_threads=0;
     std::chrono::steady_clock::time_point last_thermal_check{};
-    llama_batch reusable_batch{};
-    bool batch_allocated=false, batch_embeddings=false;
+    llama_batch token_batch{}, embedding_batch{};
+    bool token_batch_allocated=false, embedding_batch_allocated=false;
+    std::atomic<unsigned long> draft_attempts{0},draft_accepted{0};
     ggml_threadpool_t tuned_pool=nullptr;
     std::atomic<int64_t> graph_reuses{0};
     llama_sampler* sampler=nullptr;
@@ -67,7 +68,8 @@ struct Engine {
     std::string current,published;
     ~Engine(){
         stop_pipeline(false);
-        if(batch_allocated)llama_batch_free(reusable_batch);
+        if(token_batch_allocated)llama_batch_free(token_batch);
+        if(embedding_batch_allocated)llama_batch_free(embedding_batch);
         if(ctx){if(tuned_pool)llama_detach_threadpool(ctx);llama_free(ctx);}
         if(tuned_pool)ggml_threadpool_free(tuned_pool);
         if(sampler)llama_sampler_free(sampler);
@@ -106,20 +108,18 @@ struct Engine {
         }
         s.resize(i);return s;
     }
-    void batch(const llama_token *ids,const float *emb,int count,bool logits){
+    void batch(const llama_token *ids,const float *emb,int count,bool logits,bool all_logits=false){
         for(int start=0;start<count;start+=128){
             int n=std::min(128,count-start);
-            if(!batch_allocated || batch_embeddings!=(emb!=nullptr)){
-                if(batch_allocated)llama_batch_free(reusable_batch);
-                reusable_batch=llama_batch_init(128,emb?dim:0,1);
-                batch_allocated=true;batch_embeddings=emb!=nullptr;
-            }
-            auto &b=reusable_batch;b.n_tokens=n;
+            auto &b=emb?embedding_batch:token_batch;
+            auto &allocated=emb?embedding_batch_allocated:token_batch_allocated;
+            if(!allocated){b=llama_batch_init(128,emb?dim:0,1);allocated=true;}
+            b.n_tokens=n;
             for(int i=0;i<n;i++){
                 if(emb)std::copy_n(emb+size_t(start+i)*dim,dim,b.embd+size_t(i)*dim);
                 else b.token[i]=ids[start+i];
                 b.pos[i]=pos+i;b.n_seq_id[i]=1;b.seq_id[i][0]=0;
-                b.logits[i]=logits&&(start+i==count-1);
+                b.logits[i]=logits&&(all_logits||start+i==count-1);
             }
             int rc=llama_decode(ctx,b);
             if(projection && *lc_projection_error())throw std::runtime_error(lc_projection_error());
@@ -189,6 +189,34 @@ struct Engine {
         int n=thermal_status.load()>=3?std::max(1,chosen_threads/2):chosen_threads;
         if(n!=applied_threads){llama_set_n_threads(ctx,n,n);applied_threads=n;}
     }
+    llama_token greedy(int row=-1){
+        llama_token id=-1;
+        if(sampler)id=llama_get_sampled_token_ith(ctx,row);
+        if(id<0){
+            const float* lg=llama_get_logits_ith(ctx,row);
+            if(!lg)throw std::runtime_error("missing decoder logits");
+            id=llama_token(std::max_element(lg,lg+nv)-lg);
+        }
+        if(id<0||id>=nv)throw std::runtime_error("invalid token");
+        return id;
+    }
+    bool stop_token(llama_token id){
+        if(llama_vocab_is_eog(vocab,id))return true;
+        const auto part=piece(id);
+        return part=="<|im_end|>"||part=="<|endoftext|>"||part.find('|')!=std::string::npos;
+    }
+    // Only propose a second token when the first is already verified. The
+    // second must match the same model's logits at the first proposed token.
+    // On mismatch remove its KV row and decode the actual greedy token.
+    llama_token draft_next(const std::vector<llama_token>&ids,llama_token first){
+        if(ids.size()+1<previous.size()&&previous[ids.size()]==first)
+            return previous[ids.size()+1];
+        if(ids.size()>=2)for(size_t i=ids.size()-2;i>0;--i){
+            if(i+2<ids.size()&&ids[i-1]==ids[ids.size()-2]&&
+               ids[i]==ids.back()&&ids[i+1]==first)return ids[i+2];
+        }
+        return -1;
+    }
     void decode_encoded(const Encoded&enc,bool final){
         tune_thermal();
         if(final && ended && last_samples==enc.samples){
@@ -220,17 +248,28 @@ struct Engine {
         prefill_ms.store(prefill_ms.load()+ms(prefill_start));
         auto generation_start=Clock::now();
         ended=false;
-        for(int i=0;i<32;i++){
-            llama_token id=-1;
-            if(sampler)id=llama_get_sampled_token_ith(ctx,-1);
-            if(id<0){const float* lg=llama_get_logits_ith(ctx,-1);
-                if(!lg)throw std::runtime_error("missing decoder logits");
-                id=llama_token(std::max_element(lg,lg+nv)-lg);}
-            if(id<0||id>=nv)throw std::runtime_error("invalid token");
-            if(llama_vocab_is_eog(vocab,id)){ended=true;break;}
-            auto part=piece(id);
-            if(part=="<|im_end|>"||part=="<|endoftext|>"||part.find('|')!=std::string::npos){ended=true;break;}
-            ids.push_back(id);batch(&id,nullptr,1,true);
+        for(int i=0;i<32;){
+            const auto id=greedy();
+            if(stop_token(id)){ended=true;break;}
+            const auto next=speculative&&i<31?draft_next(ids,id):-1;
+            if(next>=0&&next<nv&&!stop_token(next)){
+                const int start=pos;
+                llama_token draft[]={id,next};
+                batch(draft,nullptr,2,true,true);
+                ++draft_attempts;
+                const auto actual=greedy(0);
+                ids.push_back(id);++i;
+                if(actual==next){
+                    ++draft_accepted;ids.push_back(next);++i;continue;
+                }
+                if(!llama_memory_seq_rm(llama_get_memory(ctx),0,start+1,-1))
+                    throw std::runtime_error("speculative KV rollback failed");
+                pos=start+1;
+                if(stop_token(actual)){ended=true;break;}
+                ids.push_back(actual);++i;batch(&actual,nullptr,1,true);
+                continue;
+            }
+            ids.push_back(id);++i;batch(&id,nullptr,1,true);
         }
         if(projection && lc_projection_calls()==projection_before)throw std::runtime_error("Selected projection backend did not execute");
         generate_ms=ms(generation_start);last_samples=enc.samples;
@@ -343,20 +382,23 @@ LC_EXPORT void* lc_llama_open(const char* path,int threads,int gpu_layers){
         if(!open||!e->encode||!e->free_audio)throw std::runtime_error("Crisp audio API unavailable");
         setenv("CRISP_AUDIO_WINDOWED_ATTN","1",1);
         setenv("LIVECHINESE_ACOUSTIC_CACHE","1",1);
+        const bool speculative_stream=gpu_layers==1015;
+        const bool resident_stream=gpu_layers==1016;
+        e->speculative=speculative_stream||resident_stream;
         const bool combined=gpu_layers==1007;
         const bool fused_repacked=gpu_layers==1012;
         const bool vulkan_stream=gpu_layers==1013;
         const bool sdot_stream=gpu_layers==1014;
-        const bool auto_layers=gpu_layers==1003||combined;
+        const bool auto_layers=gpu_layers==1003||combined||resident_stream;
         const bool sdot=gpu_layers==1002||sdot_stream;
         const bool packed=gpu_layers==1008;
         const bool vulkan_q3=gpu_layers==1009||vulkan_stream;
         const bool fused_stream=gpu_layers==1010;
         const bool repacked_stream=gpu_layers==1011||fused_repacked;
-        e->adaptive=auto_layers||fused_repacked||vulkan_stream||sdot_stream;
+        e->adaptive=auto_layers||fused_repacked||vulkan_stream||sdot_stream||speculative_stream;
         const bool sampler_mode=gpu_layers==1004||combined||fused_repacked||vulkan_stream;
         const bool fusion=gpu_layers==1005||fused_stream||fused_repacked;
-        const bool mel=gpu_layers==1006||combined||fused_stream||repacked_stream||vulkan_stream||sdot_stream;
+        const bool mel=gpu_layers==1006||combined||fused_stream||repacked_stream||vulkan_stream||sdot_stream||speculative_stream||resident_stream;
         setenv("LIVECHINESE_Q3_FUSED",fusion?"1":"0",1);
         setenv("LIVECHINESE_INCREMENTAL_MEL",mel?"1":"0",1);
         if(fusion||mel)gpu_layers=0;
@@ -365,10 +407,11 @@ LC_EXPORT void* lc_llama_open(const char* path,int threads,int gpu_layers){
         if(vulkan_q3)gpu_layers=-5;
         if(repacked_stream)gpu_layers=-6;
         if(auto_layers||(!fused_repacked&&!vulkan_stream&&sampler_mode))gpu_layers=0;
-        e->pipeline=gpu_layers==1001||combined||fused_stream||repacked_stream||vulkan_stream||sdot_stream;
+        e->pipeline=gpu_layers==1001||combined||fused_stream||repacked_stream||vulkan_stream||sdot_stream||speculative_stream||resident_stream;
         e->parallel_head=(gpu_layers==1000||e->pipeline) && threads>=4;
         if(gpu_layers==1000||gpu_layers==1001)gpu_layers=0;
         e->audio=open(path,e->parallel_head?threads/2:threads);if(!e->audio)throw std::runtime_error("Q3 audio open failed");
+        setenv("LLAMA_GRAPH_REUSE_DISABLE","0",1);
         llama_backend_init();
         if(gpu_layers<0){
             e->projection=-gpu_layers;
@@ -381,7 +424,7 @@ LC_EXPORT void* lc_llama_open(const char* path,int threads,int gpu_layers){
             auto mp=llama_model_default_params();mp.n_gpu_layers=layers;
             e->model=llama_model_load_from_file(path,mp);
             if(!e->model)return false;
-            auto cp=llama_context_default_params();cp.n_ctx=1024;cp.n_batch=128;cp.n_threads=nthreads;cp.n_threads_batch=nthreads;cp.no_perf=false;
+            auto cp=llama_context_default_params();cp.offload_kqv=layers>0;cp.op_offload=layers>0;cp.n_ctx=1024;cp.n_batch=128;cp.n_threads=nthreads;cp.n_threads_batch=nthreads;cp.no_perf=false;
             e->ctx=llama_init_from_model(e->model,cp);return e->ctx!=nullptr;
         };
         int nthreads=std::max(1,e->parallel_head?threads-threads/2:threads);
@@ -395,7 +438,8 @@ LC_EXPORT void* lc_llama_open(const char* path,int threads,int gpu_layers){
             double best=std::numeric_limits<double>::infinity();int best_l=0,best_t=nthreads;
             std::vector<llama_token> reference;
             // Sequential loads of the same GGUF; no second checkpoint or simultaneous models.
-            for(int layers:{0,2,4}){
+            const std::vector<int> layer_options=resident_stream?std::vector<int>{0,1,2,4,6,8,12,16}:std::vector<int>{0,2,4};
+            for(int layers:layer_options){
                 if(!load(layers,nthreads))continue;
                 e->dim=llama_model_n_embd(e->model);
                 std::vector<float> emb(size_t(e->dim)*4,0.01f);
@@ -467,5 +511,5 @@ LC_EXPORT unsigned long lc_llama_projection_calls(){return lc_projection_calls()
 LC_EXPORT unsigned long lc_llama_packed_calls(){return lc_projection_packed_calls();}
 LC_EXPORT unsigned long lc_llama_runtime_calls(){return lc_projection_runtime_calls();}
 
-LC_EXPORT double lc_llama_timing(void*p,int stage){auto&e=*static_cast<Engine*>(p);return stage==0?e.encoder_ms.load():stage==1?e.prefill_ms.load():stage==2?e.generate_ms.load():stage==3?double(e.overlaps.load()):stage==4?double(e.graph_reuses.load()):stage==5?e.chosen_layers:stage==6?e.chosen_threads:e.thermal_status.load();}
+LC_EXPORT double lc_llama_timing(void*p,int stage){auto&e=*static_cast<Engine*>(p);return stage==0?e.encoder_ms.load():stage==1?e.prefill_ms.load():stage==2?e.generate_ms.load():stage==3?double(e.overlaps.load()):stage==4?double(e.graph_reuses.load()):stage==5?e.chosen_layers:stage==6?e.chosen_threads:stage==7?e.thermal_status.load():stage==8?double(e.draft_attempts.load()):double(e.draft_accepted.load());}
 LC_EXPORT void lc_llama_cancel(void*p){static_cast<Engine*>(p)->stop_pipeline(false);}
