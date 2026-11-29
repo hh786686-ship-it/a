@@ -107,4 +107,8 @@ replace("""    if (!valid_idx.empty()) {
         ggml_backend_tensor_set""","""    }
     if (!valid_idx.empty()) {
         ggml_backend_tensor_set""")
+replace("int crisp_audio_d_model(struct crisp_audio_context* ctx) {", """unsigned long lc_conv_cache_hits(struct crisp_audio_context*ctx){
+    return ctx?ctx->lc_conv_hits:0;
+}
+int crisp_audio_d_model(struct crisp_audio_context* ctx) {""")
 p.write_text(s)

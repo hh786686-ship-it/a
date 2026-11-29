@@ -12,6 +12,7 @@ on:
       - 'samsung-r2t2/scripts/patch_incremental_mel.py'
       - 'samsung-r2t2/scripts/patch_acoustic_graph_cache.py'
       - 'samsung-r2t2/scripts/patch_incremental_conv.py'
+      - 'samsung-r2t2/native_llama/test_acoustic_cache.cpp'
       - '.github/workflows/validate-r2t2-kernel-experiments.yml'
 permissions:
   contents: read
@@ -37,5 +38,18 @@ jobs:
           python3 samsung-r2t2/scripts/patch_incremental_mel.py /tmp/crisp
           python3 samsung-r2t2/scripts/patch_acoustic_graph_cache.py /tmp/crisp
           python3 samsung-r2t2/scripts/patch_incremental_conv.py /tmp/crisp
+          cp samsung-r2t2/native_llama/test_acoustic_cache.cpp /tmp/crisp/lc_cache_test.cpp
+          printf '\nadd_executable(lc_cache_test lc_cache_test.cpp)\ntarget_link_libraries(lc_cache_test PRIVATE crisp_audio)\n' >> /tmp/crisp/CMakeLists.txt
           cmake -S /tmp/crisp -B /tmp/crisp/build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCRISPASR_BUILD_TESTS=OFF -DCRISPASR_BUILD_EXAMPLES=OFF -DCRISPASR_BUILD_SERVER=OFF -DGGML_VULKAN=OFF
-          cmake --build /tmp/crisp/build --target crisp_audio -j 2
+          cmake --build /tmp/crisp/build --target lc_cache_test -j 2
+      - name: Compare original and cached acoustic encoder on same checkpoint
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y espeak-ng ffmpeg
+          curl -fL --retry 3 https://github.com/hh786686-ship-it/a/releases/download/samsung-r2t2-a16-v0.24.0/confucius4-r2t2-q3_k.gguf -o /tmp/original.gguf
+          echo '95f7fb5d4d2d52abbfbb86157a7cbdff0ac58be4c983a3fb40c89fbe0fcf86cb  /tmp/original.gguf' | sha256sum -c -
+          espeak-ng -v cmn -w /tmp/mandarin.wav '你好，今天天气很好。我们一起学习中文。'
+          ffmpeg -v error -i /tmp/mandarin.wav -ar 16000 -ac 1 -f f32le /tmp/mandarin.pcm
+          testbin=$(find /tmp/crisp/build -name lc_cache_test -type f -perm -u+x | head -1)
+          test -n "$testbin"
+          "$testbin" /tmp/original.gguf /tmp/mandarin.pcm
