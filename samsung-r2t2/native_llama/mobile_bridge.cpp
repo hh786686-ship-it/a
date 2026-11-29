@@ -315,6 +315,7 @@ LC_EXPORT void* lc_llama_open(const char* path,int threads,int gpu_layers){
         setenv("LIVECHINESE_ACOUSTIC_CACHE","1",1);
         const bool combined=gpu_layers==1007;
         const bool sdot=gpu_layers==1002;
+        const bool packed=gpu_layers==1008;
         e->adaptive=gpu_layers==1003||combined;
         const bool sampler_mode=gpu_layers==1004||combined;
         const bool fusion=gpu_layers==1005;
@@ -323,7 +324,7 @@ LC_EXPORT void* lc_llama_open(const char* path,int threads,int gpu_layers){
         setenv("LIVECHINESE_INCREMENTAL_MEL",mel?"1":"0",1);
         if(fusion||mel)gpu_layers=0;
         setenv("LIVECHINESE_Q3_SDOT",sdot?"1":"0",1);
-        if(sdot)gpu_layers=-3;
+        if(sdot||packed)gpu_layers=-4;
         if(e->adaptive||sampler_mode)gpu_layers=0;
         e->pipeline=gpu_layers==1001||combined;
         e->parallel_head=(gpu_layers==1000||e->pipeline) && threads>=4;
