@@ -83,6 +83,18 @@ int main(){
         for(auto&st:gpu.stages)st.value={};
         std::cout<<"Double-buffer weight prefetch hits: "<<gpu.prefetch_hits<<" of "<<gpu.prefetch_starts<<" started\n";
     }
+    {
+        gpu.wait_prefetch();gpu.clear_recorded();gpu.cache.clear();gpu.cached=0;gpu.align_weight_rows=true;
+        std::vector<uint8_t>w(110*64,0x91);
+        for(size_t i=0;i<w.size();i+=110){w[i+108]=0;w[i+109]=0x24;}
+        std::vector<float>x(256),y(64);
+        for(auto&v:x)v=values(gen);
+        if(!gpu.run(w.data(),x.data(),y.data(),64,256,110))return 15;
+        if(gpu.cache.empty()||gpu.cache.back().stride!=128)return 16;
+        for(int r=0;r<64;r++){float ref=lc_q3::dot(w.data()+size_t(r)*110,x.data(),256);if(std::fabs(y[r]-ref)>0.003f+0.00003f*std::fabs(ref))return 17;}
+        gpu.clear_recorded();gpu.cache.clear();gpu.cached=0;gpu.align_weight_rows=false;
+        std::cout<<"Losslessly aligned Q3 row layout matches reference\n";
+    }
     std::cout<<"Timeline semaphore submissions: "<<gpu.timeline_value<<" (0 means fence fallback)\n";
     std::cout<<"External host memory imports: input="<<gpu.imported_inputs<<" output="<<gpu.imported_outputs<<" (zero means copied fallback)\n";
     std::cout<<4020*tested<<" GPU projections match CPU reference across "<<tested<<" workgroup sizes\n";

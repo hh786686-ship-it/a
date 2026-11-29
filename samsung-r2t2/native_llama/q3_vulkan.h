@@ -37,7 +37,8 @@ struct Runtime {
   VkDevice dev{}; VkBuffer buf{}; VkDeviceMemory memory{}; void* map{}; size_t bytes{}; uint64_t serial{};
   ~Buffer(){if(map)vkUnmapMemory(dev,memory);if(buf)vkDestroyBuffer(dev,buf,nullptr);if(memory)vkFreeMemory(dev,memory,nullptr);}
  };
- struct Entry {const void* key; size_t bytes; std::unique_ptr<Buffer> buffer;};
+ struct Entry {const void* key; size_t bytes; std::unique_ptr<Buffer> buffer; uint32_t stride;};
+ bool align_weight_rows=false;
  std::vector<Entry> cache; size_t cached=0; static constexpr size_t limit=64*1024*1024;
  std::unique_ptr<Buffer> in,out,staging;
  struct Predicted {const void* key=nullptr;size_t bytes=0;};
@@ -237,12 +238,24 @@ struct Runtime {
     std::memcpy(staging->map,weights,bytes);std::memset(static_cast<char*>(staging->map)+bytes,0,padded-bytes);
     return dispatch(*staging,padded,x,y,rows,cols,stride,tokens,x_span,y_span);
    }
-   auto b=alloc(padded);std::memcpy(b->map,weights,bytes);std::memset(static_cast<char*>(b->map)+bytes,0,padded-bytes);cached+=padded;
-   cache.push_back({weights,bytes,std::move(b)});it=cache.end()-1;
+   // Lossless row alignment: never change Q3 bytes, scales or dimensions.
+   uint32_t resident_stride=stride;
+   if(align_weight_rows&&stride<=UINT32_MAX-63){
+    const uint32_t candidate=(stride+63u)&~63u;
+    const size_t candidate_size=size_t(rows)*candidate;
+    if(candidate_size<=limit-cached&&candidate_size<=props.limits.maxStorageBufferRange)resident_stride=candidate;
+   }
+   const size_t resident_bytes=(size_t(rows)*resident_stride+3)&~size_t(3);
+   auto b=alloc(resident_bytes);
+   std::memset(b->map,0,resident_bytes);
+   if(resident_stride==stride)std::memcpy(b->map,weights,bytes);
+   else for(uint32_t row=0;row<rows;row++)std::memcpy(static_cast<char*>(b->map)+size_t(row)*resident_stride,static_cast<const char*>(weights)+size_t(row)*stride,stride);
+   cached+=resident_bytes;
+   cache.push_back({weights,bytes,std::move(b),resident_stride});it=cache.end()-1;
   }
   // Frequently reused matrices stay mapped; no per-token weight upload on hits.
   if(immutable_model)prepare_next(weights,-1);
-  return dispatch(*it->buffer,padded,x,y,rows,cols,stride,tokens,x_span,y_span);
+  return dispatch(*it->buffer,it->buffer->bytes,x,y,rows,cols,it->stride,tokens,x_span,y_span);
  }
  void clear_recorded(){
   for(auto&r:recorded){vkFreeCommandBuffers(device,cp,1,&r.command);vkFreeDescriptorSets(device,pool,1,&r.descriptors);}

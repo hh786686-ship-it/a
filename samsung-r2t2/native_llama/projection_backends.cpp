@@ -273,7 +273,9 @@ extern "C" int lc_projection_open(int mode,int nthreads){
                 for(size_t i=0;i<input.size();i++)input[i]=float(int(i%29)-14)/14;
                 for(unsigned t=0;t<tokens;t++)for(unsigned j=0;j<rows;j++)
                     reference[t*rows+j]=lc_q3::dot(weights.data()+j*stride,input.data()+t*cols,cols);
-                double best=std::numeric_limits<double>::infinity();unsigned chosen=0;
+                double best=std::numeric_limits<double>::infinity();unsigned chosen=0;bool best_aligned=false;
+                for(bool aligned:{false,true}){
+                gpu->clear_recorded();gpu->cache.clear();gpu->cached=0;gpu->align_weight_rows=aligned;
                 for(unsigned wg:{32u,64u,128u,164u,264u}){
                     if(!gpu->select_workgroup(wg))continue;
                     if(!gpu->run(weights.data(),input.data(),result.data(),rows,cols,stride,tokens))continue;
@@ -284,9 +286,10 @@ extern "C" int lc_projection_open(int mode,int nthreads){
                     auto start=std::chrono::steady_clock::now();
                     for(int i=0;i<3;i++)if(!gpu->run(weights.data(),input.data(),result.data(),rows,cols,stride,tokens)){valid=false;break;}
                     const double ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
-                    if(valid&&ms<best){best=ms;chosen=wg;}
+                    if(valid&&ms<best){best=ms;chosen=wg;best_aligned=aligned;}
                 }
-                gpu->cache.clear();gpu->cached=0;
+                }
+                gpu->clear_recorded();gpu->cache.clear();gpu->cached=0;gpu->align_weight_rows=best_aligned;
                 if(!chosen)throw std::runtime_error("No numerically valid Vulkan workgroup");
                 return chosen;
             };
