@@ -1,5 +1,6 @@
 #include "llama.h"
 #include "ggml-cpu.h"
+#include "ggml-backend.h"
 #include <sched.h>
 #include <algorithm>
 #include <future>
@@ -403,7 +404,12 @@ LC_EXPORT void* lc_llama_open(const char* path,int threads,int gpu_layers){
         const bool speculative_stream=gpu_layers==1015;
         const bool resident_stream=gpu_layers==1016;
         const bool projection_auto=gpu_layers==1017;
-        e->speculative=speculative_stream||resident_stream||projection_auto;
+        const bool full_gpu=gpu_layers==1018;
+        const bool fixed_cpu=gpu_layers==1019;
+        const bool fixed_gpu=gpu_layers==1020;
+        const bool fixed_graph=fixed_cpu||fixed_gpu;
+        const bool full_resident=full_gpu||fixed_gpu;
+        e->speculative=speculative_stream||resident_stream||projection_auto||full_resident||fixed_cpu;
         const bool combined=gpu_layers==1007;
         const bool fused_repacked=gpu_layers==1012;
         const bool vulkan_stream=gpu_layers==1013;
@@ -414,13 +420,15 @@ LC_EXPORT void* lc_llama_open(const char* path,int threads,int gpu_layers){
         const bool vulkan_q3=gpu_layers==1009||vulkan_stream;
         const bool fused_stream=gpu_layers==1010;
         const bool repacked_stream=gpu_layers==1011||fused_repacked;
-        e->adaptive=auto_layers||fused_repacked||vulkan_stream||sdot_stream||speculative_stream||projection_auto;
+        e->adaptive=auto_layers||fused_repacked||vulkan_stream||sdot_stream||speculative_stream||projection_auto||full_resident||fixed_cpu;
         const bool sampler_mode=gpu_layers==1004||combined||fused_repacked||vulkan_stream;
         const bool fusion=gpu_layers==1005||fused_stream||fused_repacked;
-        const bool mel=gpu_layers==1006||combined||fused_stream||repacked_stream||vulkan_stream||sdot_stream||speculative_stream||resident_stream||projection_auto;
+        const bool mel=gpu_layers==1006||combined||fused_stream||repacked_stream||vulkan_stream||sdot_stream||speculative_stream||resident_stream||projection_auto||full_resident||fixed_cpu;
         setenv("LIVECHINESE_Q3_FUSED",fusion?"1":"0",1);
         setenv("LIVECHINESE_INCREMENTAL_MEL",mel?"1":"0",1);
         setenv("LIVECHINESE_ACOUSTIC_GRAPH_CACHE",mel?"1":"0",1);
+        setenv("LIVECHINESE_INCREMENTAL_CONV",mel?"1":"0",1);
+        setenv("LIVECHINESE_FIXED_KV_GRAPH",fixed_graph?"1":"0",1);
         if(fusion||mel)gpu_layers=0;
         setenv("LIVECHINESE_Q3_SDOT",sdot?"1":"0",1);
         if(sdot||packed)gpu_layers=-4;
@@ -428,12 +436,22 @@ LC_EXPORT void* lc_llama_open(const char* path,int threads,int gpu_layers){
         if(repacked_stream)gpu_layers=-6;
         if(projection_auto)gpu_layers=-7;
         if(auto_layers||(!fused_repacked&&!vulkan_stream&&sampler_mode))gpu_layers=0;
-        e->pipeline=gpu_layers==1001||combined||fused_stream||repacked_stream||vulkan_stream||sdot_stream||speculative_stream||resident_stream||projection_auto;
+        if(full_resident)gpu_layers=999;
+        e->pipeline=gpu_layers==1001||combined||fused_stream||repacked_stream||vulkan_stream||sdot_stream||speculative_stream||resident_stream||projection_auto||full_resident||fixed_cpu;
         e->parallel_head=(gpu_layers==1000||e->pipeline) && threads>=4;
         if(gpu_layers==1000||gpu_layers==1001)gpu_layers=0;
         e->audio=open(path,e->parallel_head?threads/2:threads);if(!e->audio)throw std::runtime_error("Q3 audio open failed");
         setenv("LLAMA_GRAPH_REUSE_DISABLE","0",1);
         llama_backend_init();
+        if(full_resident){
+            auto dev=ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_IGPU);
+            if(!dev)dev=ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+            if(!dev)throw std::runtime_error("No Vulkan GPU for resident inference");
+            size_t free_bytes=0,total_bytes=0;ggml_backend_dev_memory(dev,&free_bytes,&total_bytes);
+            std::ifstream file(path,std::ios::binary|std::ios::ate);
+            const auto size=file.tellg();
+            if(size<=0||free_bytes<size_t(size)+size_t(192)*1024*1024)throw std::runtime_error("Insufficient reported GPU memory for full resident decoder");
+        }
         if(gpu_layers<0){
             e->projection=-gpu_layers;
             if(lc_projection_open(e->projection,threads))throw std::runtime_error(lc_projection_error());
@@ -445,7 +463,7 @@ LC_EXPORT void* lc_llama_open(const char* path,int threads,int gpu_layers){
             auto mp=llama_model_default_params();mp.n_gpu_layers=layers;
             e->model=llama_model_load_from_file(path,mp);
             if(!e->model)return false;
-            auto cp=llama_context_default_params();cp.offload_kqv=layers>0;cp.op_offload=layers>0;cp.n_ctx=1024;cp.n_batch=128;cp.n_threads=nthreads;cp.n_threads_batch=nthreads;cp.no_perf=false;
+            auto cp=llama_context_default_params();cp.offload_kqv=layers>0;cp.op_offload=layers>0;cp.n_ctx=fixed_graph?512:1024;cp.n_batch=128;cp.n_threads=nthreads;cp.n_threads_batch=nthreads;cp.no_perf=false;
             e->ctx=llama_init_from_model(e->model,cp);return e->ctx!=nullptr;
         };
         int nthreads=std::max(1,e->parallel_head?threads-threads/2:threads);
