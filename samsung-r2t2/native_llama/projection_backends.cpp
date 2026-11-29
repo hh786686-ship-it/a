@@ -11,6 +11,8 @@
 #include <cstdlib>
 #include <dlfcn.h>
 #include <memory>
+#include <mutex>
+#include <unordered_map>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -67,6 +69,22 @@ struct OrtProjection {
 };
 std::unique_ptr<OrtProjection> ort;
 std::unique_ptr<lc_vk::Runtime> gpu;
+using Repacked=std::vector<lc_q3::RepackedBlock>;
+std::mutex repack_mutex;
+std::unordered_map<const void*,std::shared_ptr<const Repacked>> repacked;
+size_t repacked_bytes=0;
+constexpr size_t repack_budget=32*1024*1024;
+std::shared_ptr<const Repacked> get_repacked(const ggml_tensor*w){
+    std::lock_guard<std::mutex> guard(repack_mutex);
+    auto it=repacked.find(w->data);if(it!=repacked.end())return it->second;
+    size_t blocks=size_t(w->ne[0]/256)*w->ne[1];
+    if(!blocks||blocks>(repack_budget-repacked_bytes)/sizeof(lc_q3::RepackedBlock))return {};
+    try{
+        auto p=std::make_shared<Repacked>(blocks);
+        lc_q3::repack(static_cast<const uint8_t*>(w->data),p->data(),int(blocks));
+        repacked.emplace(w->data,p);repacked_bytes+=blocks*sizeof(lc_q3::RepackedBlock);return p;
+    }catch(const std::bad_alloc&){return {};}
+}
 void multiply(const float*a,const float*b,float*c,int m,int n,int k){
     if(selected==1){ort->run(a,b,c,m,n,k);return;}
     if(selected==2){
@@ -86,7 +104,7 @@ void multiply(const float*a,const float*b,float*c,int m,int n,int k){
 }
 }
 extern "C" int lc_projection_active(){return selected!=0;}
-extern "C" int lc_projection_q3_only(){return selected==4||selected==5;}
+extern "C" int lc_projection_q3_only(){return selected>=4&&selected<=6;}
 extern "C" const char* lc_projection_error(){return failure.c_str();}
 extern "C" unsigned long lc_projection_calls(){return calls.load();}
 extern "C" unsigned long lc_projection_packed_calls(){return packed_calls.load();}
@@ -107,19 +125,21 @@ extern "C" void lc_projection_packed_run(const ggml_tensor*w,const ggml_tensor*x
     const bool sdot=opt&&*opt=='1';
     static thread_local std::vector<lc_q3::Activation16> qa;
     if(sdot){qa.resize(size_t(m)*k/16);lc_q3::quantize(src,qa.data(),m*k);}
+    auto rp=(selected==6&&m==1&&!sdot)?get_repacked(w):std::shared_ptr<const Repacked>{};
     for(int j=begin;j<end;j++){
         const auto*row=static_cast<const uint8_t*>(w->data)+size_t(j)*w->nb[1];
-        if(sdot){for(int i=0;i<m;i++)dst[size_t(i)*n+j]=lc_q3::dot_sdot(row,qa.data()+size_t(i)*k/16,k);}
+        if(rp)dst[j]=lc_q3::repacked_dot(rp->data()+size_t(j)*(k/256),src,k);
+        else if(sdot){for(int i=0;i<m;i++)dst[size_t(i)*n+j]=lc_q3::dot_sdot(row,qa.data()+size_t(i)*k/16,k);}
         else if(m>=4)lc_q3::panel_dot(row,src,dst+j,k,m,n);
         else for(int i=0;i<m;i++)dst[size_t(i)*n+j]=lc_q3::dot(row,src+size_t(i)*k,k);
     }
     if(ith==0){++packed_calls;++calls;}
 }
-extern "C" void lc_projection_close(){selected=0;gpu.reset();ort.reset();failure.clear();}
+extern "C" void lc_projection_close(){selected=0;gpu.reset();ort.reset();repacked.clear();repacked_bytes=0;failure.clear();}
 extern "C" int lc_projection_open(int mode,int nthreads){
     lc_projection_close();calls=0;packed_calls=0;runtime_calls=0;threads=std::max(1,nthreads);selected=mode;
     try{
-        if(mode<1||mode>5)throw std::runtime_error("Invalid backend");
+        if(mode<1||mode>6)throw std::runtime_error("Invalid backend");
         if(mode==5){
             gpu=std::make_unique<lc_vk::Runtime>();gpu->init();
             // Exercise actual shader against the scalar/NEON reference before accepting the backend.
@@ -129,7 +149,7 @@ extern "C" int lc_projection_open(int mode,int nthreads){
             for(int i=0;i<2;i++){float ref=lc_q3::dot(w.data()+i*110,x,256);if(!std::isfinite(y[i])||std::fabs(y[i]-ref)>0.002f+0.00002f*std::fabs(ref))throw std::runtime_error("Q3 Vulkan numerical mismatch");}
             gpu->cache.clear();gpu->cached=0;return 0;
         }
-        if(mode==4)return 0; // packed Q3 only; other types use native GGML
+        if(mode==4||mode==6)return 0; // packed Q3 only; other types use native GGML
         if(mode==1){ort=std::make_unique<OrtProjection>();ort->init();}
         // Fail closed if the selected runtime cannot execute a known matrix.
         float a[]={1,2,3,4,5,6}, b[]={1,0,1,0,1,0}, c[4]={};
