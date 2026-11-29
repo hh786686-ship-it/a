@@ -176,13 +176,16 @@ void recognitionWorker(SendPort parent) async {
         final mean = energy / n;
         double peak = 0;
         for (final sample in pcm) { peak = math.max(peak, sample.abs()); }
-        final speech = mean >= math.max(0.00000016, noiseFloor * 3) || peak >= 0.012;
+        final speech = mean >= math.max(0.000004, noiseFloor * 4) || (peak >= 0.025 && mean >= 0.000001);
         if (!speech) noiseFloor = noiseFloor * 0.9 + mean * 0.1;
         if (speech) {
+          // Normalize quiet speech without amplifying rejected silence.
+          final gain = math.min(8.0, math.min(0.06 / math.sqrt(mean), 0.95 / math.max(peak, 0.000001)));
+          if (gain > 1.0) { for (var i = 0; i < n; i++) { pcm[i] *= gain; } }
           // Decode each bounded PCM chunk directly, bypassing native streams.
           parent.send({'type': 'phase', 'run': run, 'phase': 'Direct transcription'});
-          // Bound runaway generations, while retaining a generous budget for one second of Mandarin.
-          session!.setMaxNewTokens(24);
+          // Preserve a full recognition budget for the two-second context.
+          session!.setMaxNewTokens(64);
           final segments = session!.transcribe(pcm, language: 'zh');
           parent.send({'type': 'phase', 'run': run, 'phase': 'Formatting result'});
           try {
@@ -351,10 +354,10 @@ class _LiveCaptionsState extends State<LiveCaptions> {
   }
 
   void _pumpAudio() {
-    if (!_listening || _inFlight || _pendingAudio.length < 32000) return;
+    if (!_listening || _inFlight || _pendingAudio.length < 64000) return;
     final queued = _pendingAudio.takeBytes();
-    // Keep first-result latency bounded; do not inflate the inference window under load.
-    final count = math.min(queued.length ~/ 2 * 2, 32000);
+    // Fixed two-second context reduces clipped words and repeated prompt overhead.
+    final count = math.min(queued.length ~/ 2 * 2, 64000);
     _inFlight = true;
     _decodeStart = DateTime.now();
     _decodePhase = 'Queued for worker';
@@ -766,7 +769,7 @@ class _LiveCaptionsState extends State<LiveCaptions> {
       final audio = await _recorder.startStream(const RecordConfig(
         encoder: AudioEncoder.pcm16bits,
         sampleRate: 16000, numChannels: 1,
-        autoGain: false, echoCancel: false, noiseSuppress: false,
+        autoGain: true, echoCancel: false, noiseSuppress: true,
       ));
       _micSub = audio.listen((bytes) {
         _audioBytes += bytes.length;
@@ -779,12 +782,12 @@ class _LiveCaptionsState extends State<LiveCaptions> {
           setState(() => _micLevel = math.sqrt(sum / (bytes.length ~/ 2)));
         }
         _pendingAudio.add(bytes);
-        if (_pendingAudio.length > 32000 * 6) {
+        if (_pendingAudio.length > 32000 * 30) {
           final queued = _pendingAudio.takeBytes();
-          final excess = queued.length - 32000 * 6;
+          final excess = queued.length - 32000 * 30;
           _skippedBytes += excess;
           _pendingAudio.add(Uint8List.sublistView(queued, excess));
-          if (mounted) setState(() => _status = 'Recognition cannot keep up; 6-second queue exceeded, older audio skipped.');
+          if (mounted) setState(() => _status = 'Recognition cannot keep up; 30-second queue exceeded, older audio skipped.');
         }
         _pumpAudio();
       }, onError: (Object e) { if (mounted) setState(() => _status = 'Microphone stream error: $e'); });
