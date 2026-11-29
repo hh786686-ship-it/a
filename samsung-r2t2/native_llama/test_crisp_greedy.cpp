@@ -15,6 +15,8 @@ int main(int argc,char**argv){
     std::unique_ptr<qwen3_asr_context,decltype(&qwen3_asr_free)>ctx(qwen3_asr_init_from_file(argv[1],p),qwen3_asr_free);
     if(!ctx)return 3;
     std::cout<<"Original model loaded\n";
+    setenv("CRISP_AUDIO_WINDOWED_ATTN","1",1);
+    setenv("LIVECHINESE_ACOUSTIC_CACHE","1",1);
     for(int index=2;index<argc;index++){
         std::ifstream f(argv[index],std::ios::binary|std::ios::ate);
         const auto bytes=f.tellg();
