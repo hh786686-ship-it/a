@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'alternative_r2t2.dart';
+import 'backend_calibration.dart';
 import 'dart:convert';
 import 'dart:ffi' as ffi;
 import 'package:ffi/ffi.dart';
@@ -98,6 +99,96 @@ void setNativeEnv(String key, String value) {
   finally { calloc.free(k); calloc.free(v); }
 }
 
+/// Original recognizer adapter for measured baseline and safe fallback.
+class CrispCaptionEngine implements CaptionEngine {
+  final CrispasrSession session;
+  StreamingSession? _stream;
+  String _text='';
+  CrispCaptionEngine(this.session);
+  @override
+  void start(){
+    _stream?.close();_text='';
+    _stream=session.openStream(stepMs:800,lengthMs:12000,language:'zh');
+  }
+  @override
+  String feed(Float32List pcm){
+    final update=_stream!.feed(pcm);
+    if(update!=null)_text=update.text;
+    return _text;
+  }
+  @override
+  String finish(){
+    final update=_stream!.flush();
+    if(update!=null)_text=update.text;
+    _stream!.close();_stream=null;return _text;
+  }
+  @override
+  void close(){_stream?.close();_stream=null;session.close();}
+}
+
+Future<({CaptionEngine engine,String description})> chooseValidatedBackend(Map message,SendPort parent) async {
+  final path=message['path'] as String, threads=message['threads'] as int? ?? 4;
+  final fixtures=<CalibrationSample>[];
+  final raw=(message['calibration'] as List).cast<Uint8List>();
+  const phrases=['你好，今天天气很好。','我们一起学习中文。'];
+  for(var i=0;i<raw.length;i++){
+    final bytes=ByteData.sublistView(raw[i]);
+    final pcm=Float32List(bytes.lengthInBytes~/2);
+    for(var j=0;j<pcm.length;j++)pcm[j]=bytes.getInt16(j*2,Endian.little)/32768.0;
+    fixtures.add(CalibrationSample(pcm,phrases[i]));
+  }
+  if(fixtures.length!=phrases.length||fixtures.any((f)=>f.pcm.isEmpty))throw StateError('Offline calibration audio missing');
+  CaptionEngine baselineOpen(){
+    setNativeEnv('CRISP_AUDIO_WINDOWED_ATTN','1');
+    setNativeEnv('LIVECHINESE_ACOUSTIC_CACHE','1');
+    setNativeEnv('LIVECHINESE_PARALLEL_PREFILL','0');
+    setNativeEnv('LIVECHINESE_INCREMENTAL_MEL','0');
+    setNativeEnv('LIVECHINESE_ONNX_ENCODER','');
+    setNativeEnv('LIVECHINESE_ENCODER_GPU','0');
+    setNativeEnv('LIVECHINESE_OUTPUT_GPU','0');
+    setNativeEnv('CRISPASR_KV_QUANT',message['compact']==true?'q8_0':'f16');
+    setNativeEnv('CRISPASR_KV_ON_CPU','0');
+    final model=CrispasrSession.openWithParams(path,backend:'qwen3',useGpu:false,nThreads:threads,nGpuLayers:0,flashAttn:message['flash']==true,verbosity:1);
+    model.setMaxNewTokens(32);
+    return CrispCaptionEngine(model);
+  }
+  parent.send({'type':'phase','phase':'Measuring original CrispASR baseline'});
+  final original=baselineOpen();
+  late final CalibrationResult baseline;
+  try{baseline=await calibrate(original,fixtures);}finally{original.close();}
+  final candidates=<String,CaptionEngine Function()>{
+    'CrispASR CPU':baselineOpen,
+    for(final config in const <String,int>{
+      'llama CPU':0,'llama Vulkan 2 layers':2,'llama Vulkan 4 layers':4,
+      'pipeline':1001,'SDOT':1002,'combined adaptive':1007,'packed CPU':1008,
+      'packed Vulkan':1009,'fused streaming':1010,'aligned streaming':1011,
+      'ONNX hybrid':-1,'MNN hybrid':-2,'TVM hybrid':-3,
+    }.entries) config.key:()=>LlamaR2T2.open(path,threads,config.value),
+    if((message['alternativePath'] as String? ?? '').isNotEmpty)
+      'audio.cpp CPU':()=>AlternativeR2T2.open(message['alternativePath'] as String,'cpu',threads),
+    if((message['alternativePath'] as String? ?? '').isNotEmpty)
+      'audio.cpp Vulkan':()=>AlternativeR2T2.open(message['alternativePath'] as String,'vulkan',threads),
+  };
+  var winner='CrispASR CPU', best=baseline;
+  for(final entry in candidates.entries.skip(1)){
+    parent.send({'type':'phase','phase':'Calibrating ${entry.key}'});
+    CaptionEngine? trial;
+    try {
+      trial=entry.value();
+      final measured=await calibrate(trial,fixtures);
+      final valid=passesAccuracy(fixtures,baseline.transcripts,measured.transcripts);
+      if(valid&&measured.firstCaptionMs<=baseline.firstCaptionMs&&measured.score<best.score){
+        winner=entry.key;best=measured;
+      }
+      parent.send({'type':'timing','text':'${entry.key}: ${valid?"accuracy gate passed":"accuracy gate failed"}; first ${measured.firstCaptionMs}ms, final delay ${measured.finalDelayMs}ms'});
+    }catch(e){parent.send({'type':'timing','text':'${entry.key}: calibration failed: $e'});}
+    finally{trial?.close();}
+  }
+  try {
+    return (engine:candidates[winner]!(),description:'$winner · fixture first ${best.firstCaptionMs}ms · final delay ${best.finalDelayMs}ms');
+  }catch(_){return (engine:baselineOpen(),description:'CrispASR CPU fallback');}
+}
+
 /// Recognition runs outside the UI isolate to keep the microphone and screen responsive.
 void recognitionWorker(SendPort parent) async {
   final inbox = ReceivePort();
@@ -142,6 +233,12 @@ void recognitionWorker(SendPort parent) async {
         session?.close(); session=null;
         alternative?.close(); alternative=null;
         final alt=message['alternative'] as String? ?? '';
+        if(alt=='auto-validated'){
+          final chosen=await chooseValidatedBackend(message,parent);
+          alternative=chosen.engine;
+          parent.send({'type':'ready','kind':1,'nnapi':false,'backend':chosen.description});
+          continue;
+        }
         if (alt.isNotEmpty) {
           alternative=alt.startsWith('llama-')
               ? LlamaR2T2.open(message['path'] as String,message['threads'] as int? ?? 4, const {'llama-vulkan':4,'llama-parallel':1000,'llama-pipeline':1001,'llama-sdot':1002,'llama-auto':1003,'llama-sampler':1004,'llama-fused':1005,'llama-mel':1006,'llama-combined':1007,'llama-packed':1008,'llama-q3-vulkan':1009,'llama-fused-stream':1010,'llama-repacked-stream':1011,'llama-onnx':-1,'llama-mnn':-2,'llama-tvm':-3}[alt] ?? 0)
@@ -772,14 +869,25 @@ class _LiveCaptionsState extends State<LiveCaptions> {
     setState(() => _status = 'Loading model ($layers GPU layers)…');
     try {
       if (_alternative.isNotEmpty && !_useQ3) throw StateError('Alternative engine requires the original Q3 model');
-      final alternativePath = _alternative.isEmpty || _alternative.startsWith('llama-') ? '' : await _prepareAlternative(model);
+      String alternativePath='';
+      if(_alternative.isNotEmpty&&!_alternative.startsWith('llama-')){
+        try{alternativePath=await _prepareAlternative(model);}
+        catch(_){if(_alternative!='auto-validated')rethrow;}
+      }
+      final calibration=<Uint8List>[];
+      if(_alternative=='auto-validated'){
+        for(final name in ['calibration1.pcm','calibration2.pcm']){
+          final data=await rootBundle.load('assets/r2t2_metadata/$name');
+          calibration.add(data.buffer.asUint8List(data.offsetInBytes,data.lengthInBytes));
+        }
+      }
       if (layers > 0 || _useOnnx || _alternative.isNotEmpty) await _loadMarker!.writeAsString('experimental', flush: true);
       _updates = ReceivePort();
       _worker = await Isolate.spawn(recognitionWorker, _updates!.sendPort, onError: _updates!.sendPort, onExit: _updates!.sendPort);
       _updates!.listen((message) {
         if (message is SendPort) {
           _send = message;
-          _send!.send({'op': 'load', 'alternative': _alternative, 'alternativePath': alternativePath, 'path': model.path, 'layers': layers, 'threads': _cpuThreads, 'compact': _compactCache, 'cpuCache': _cpuCache, 'encoderGpu': _encoderGpu, 'outputGpu': _outputGpu, 'flash': _flashAttention, 'onnxPath': encoderPath?.path ?? '', 'nnapi': _useOnnx && _useNnapi});
+          _send!.send({'op': 'load', 'alternative': _alternative, 'alternativePath': alternativePath, 'calibration':calibration, 'path': model.path, 'layers': layers, 'threads': _cpuThreads, 'compact': _compactCache, 'cpuCache': _cpuCache, 'encoderGpu': _encoderGpu, 'outputGpu': _outputGpu, 'flash': _flashAttention, 'onnxPath': encoderPath?.path ?? '', 'nnapi': _useOnnx && _useNnapi});
         } else if ((message == null || message is List) && mounted) {
           _micSub?.cancel();
           unawaited(_recorder.stop());
@@ -791,7 +899,7 @@ class _LiveCaptionsState extends State<LiveCaptions> {
           switch (message['type']) {
             case 'ready':
               unawaited(_clearLoadMarker());
-              setState(() { _loadingModel = false; _loaded = true; _status = message['kind']==1 ? 'Alternative $_alternative ready. Tap Start listening.' : _useOnnx ? (message['nnapi'] == true ? 'NNAPI provider enabled + CPU decoder. Actual hardware placement unverified.' : 'ONNX CPU encoder + GGUF decoder ready.') : (layers > 0 ? '$layers GPU layers requested. Tap Start listening.' : 'CPU mode ready. Tap Start listening.'); });
+              setState(() { _loadingModel = false; _loaded = true; _status = message['kind']==1 ? 'Alternative ${message['backend'] ?? _alternative} ready. Tap Start listening.' : _useOnnx ? (message['nnapi'] == true ? 'NNAPI provider enabled + CPU decoder. Actual hardware placement unverified.' : 'ONNX CPU encoder + GGUF decoder ready.') : (layers > 0 ? '$layers GPU layers requested. Tap Start listening.' : 'CPU mode ready. Tap Start listening.'); });
               break;
             case 'started':
               setState(() => _status = 'Listening to phone speaker…');
@@ -936,7 +1044,7 @@ class _LiveCaptionsState extends State<LiveCaptions> {
         )),
         const SizedBox(height: 15),
         if (!_loaded && !_loadingModel && _updates == null && !_checkingRecovery)
-          DropdownButton<String>(dropdownColor: const Color(0xff243044), value: _alternative, style: const TextStyle(color: Colors.white), items: const [DropdownMenuItem(value:'',child:Text('CrispASR (default)')),DropdownMenuItem(value:'cpu',child:Text('audio.cpp CPU (experimental)')),DropdownMenuItem(value:'vulkan',child:Text('audio.cpp Vulkan (experimental)')),DropdownMenuItem(value:'llama-cpu',child:Text('llama.cpp CPU (experimental)')),DropdownMenuItem(value:'llama-parallel',child:Text('llama.cpp split-thread parallel (experimental)')),DropdownMenuItem(value:'llama-pipeline',child:Text('llama.cpp continuous pipeline (experimental)')),DropdownMenuItem(value:'llama-sdot',child:Text('Packed Q3 SDOT (experimental)')),DropdownMenuItem(value:'llama-auto',child:Text('Auto-calibrate CPU/GPU (experimental)')),DropdownMenuItem(value:'llama-sampler',child:Text('Backend greedy sampling (experimental)')),DropdownMenuItem(value:'llama-fused',child:Text('Fused QKV and gate/up (experimental)')),DropdownMenuItem(value:'llama-mel',child:Text('Incremental mel (experimental)')),DropdownMenuItem(value:'llama-combined',child:Text('Combined adaptive streaming (experimental)')),DropdownMenuItem(value:'llama-packed',child:Text('Direct packed Q3 CPU (experimental)')),DropdownMenuItem(value:'llama-q3-vulkan',child:Text('Direct packed Q3 Vulkan (experimental)')),DropdownMenuItem(value:'llama-fused-stream',child:Text('Fused CPU streaming (experimental)')),DropdownMenuItem(value:'llama-repacked-stream',child:Text('Cache-aligned Q3 streaming (experimental)')),DropdownMenuItem(value:'llama-vulkan',child:Text('llama.cpp Vulkan 4 layers (experimental)')),DropdownMenuItem(value:'llama-onnx',child:Text('ONNX decoder projections (experimental)')),DropdownMenuItem(value:'llama-mnn',child:Text('MNN decoder projections (experimental)')),DropdownMenuItem(value:'llama-tvm',child:Text('TVM decoder projections (experimental)'))], onChanged: (_loaded || _loadingModel || _downloading || _transferring) ? null : (v) { if(v!=null) setState(() { _alternative=v; if(v.isNotEmpty) { _useQ3=true; _modelVerified=false; _useOnnx=false; _useNnapi=false; _gpuLayers=0; } }); }),
+          DropdownButton<String>(dropdownColor: const Color(0xff243044), value: _alternative, style: const TextStyle(color: Colors.white), items: const [DropdownMenuItem(value:'',child:Text('CrispASR (default)')),DropdownMenuItem(value:'auto-validated',child:Text('Accuracy-gated backend calibration (experimental)')),DropdownMenuItem(value:'cpu',child:Text('audio.cpp CPU (experimental)')),DropdownMenuItem(value:'vulkan',child:Text('audio.cpp Vulkan (experimental)')),DropdownMenuItem(value:'llama-cpu',child:Text('llama.cpp CPU (experimental)')),DropdownMenuItem(value:'llama-parallel',child:Text('llama.cpp split-thread parallel (experimental)')),DropdownMenuItem(value:'llama-pipeline',child:Text('llama.cpp continuous pipeline (experimental)')),DropdownMenuItem(value:'llama-sdot',child:Text('Packed Q3 SDOT (experimental)')),DropdownMenuItem(value:'llama-auto',child:Text('Auto-calibrate CPU/GPU (experimental)')),DropdownMenuItem(value:'llama-sampler',child:Text('Backend greedy sampling (experimental)')),DropdownMenuItem(value:'llama-fused',child:Text('Fused QKV and gate/up (experimental)')),DropdownMenuItem(value:'llama-mel',child:Text('Incremental mel (experimental)')),DropdownMenuItem(value:'llama-combined',child:Text('Combined adaptive streaming (experimental)')),DropdownMenuItem(value:'llama-packed',child:Text('Direct packed Q3 CPU (experimental)')),DropdownMenuItem(value:'llama-q3-vulkan',child:Text('Direct packed Q3 Vulkan (experimental)')),DropdownMenuItem(value:'llama-fused-stream',child:Text('Fused CPU streaming (experimental)')),DropdownMenuItem(value:'llama-repacked-stream',child:Text('Cache-aligned Q3 streaming (experimental)')),DropdownMenuItem(value:'llama-vulkan',child:Text('llama.cpp Vulkan 4 layers (experimental)')),DropdownMenuItem(value:'llama-onnx',child:Text('ONNX decoder projections (experimental)')),DropdownMenuItem(value:'llama-mnn',child:Text('MNN decoder projections (experimental)')),DropdownMenuItem(value:'llama-tvm',child:Text('TVM decoder projections (experimental)'))], onChanged: (_loaded || _loadingModel || _downloading || _transferring) ? null : (v) { if(v!=null) setState(() { _alternative=v; if(v.isNotEmpty) { _useQ3=true; _modelVerified=false; _useOnnx=false; _useNnapi=false; _gpuLayers=0; } }); }),
           SwitchListTile(title: const Text('Use smaller Q3 model (off = original Q4)', style: TextStyle(color: Colors.white)), value: _useQ3, onChanged: (_loaded || _loadingModel || _downloading || _transferring || _checkingRecovery) ? null : (v) => setState(() { _useQ3 = v; _modelVerified = false; _progress = 0; _status = 'Model changed. Download or load the selected model.'; })),
           DropdownButton<int>(dropdownColor: const Color(0xff243044), value: _gpuLayers, style: const TextStyle(color: Colors.white), items: const [DropdownMenuItem(value: 0, child: Text('CPU only')), DropdownMenuItem(value: 1, child: Text('GPU 1 layer')), DropdownMenuItem(value: 2, child: Text('GPU 2 layers (default)')), DropdownMenuItem(value: 3, child: Text('GPU 3 layers')), DropdownMenuItem(value: 4, child: Text('GPU 4 layers')), DropdownMenuItem(value: 6, child: Text('GPU 6 layers')), DropdownMenuItem(value: 8, child: Text('GPU 8 layers')), DropdownMenuItem(value: 12, child: Text('GPU 12 layers')), DropdownMenuItem(value: 16, child: Text('GPU 16 layers'))], onChanged: (v) { if (v != null) setState(() => _gpuLayers = v); }),
         if (!_loaded && !_loadingModel && _updates == null && !_checkingRecovery) ...[
