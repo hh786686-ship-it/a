@@ -127,6 +127,10 @@ class AlternativeR2T2 implements CaptionEngine {
 class LlamaR2T2 implements CaptionEngine {
   final f.DynamicLibrary lib;
   H _handle=f.nullptr;
+  f.Pointer<f.Float> _pcmBuffer=f.nullptr;
+  int _pcmCapacity=0;
+  late final _feedNative=lib.lookupFunction<S Function(H,f.Pointer<f.Float>,f.Int32),S Function(H,f.Pointer<f.Float>,int)>('lc_llama_feed');
+  late final _pollNative=lib.lookupFunction<S Function(H),S Function(H)>('lc_llama_poll');
   LlamaR2T2._(this.lib);
   static LlamaR2T2 open(String path, int threads, int gpuLayers) {
     final engine=LlamaR2T2._(f.DynamicLibrary.open('libllama_bridge.so'));
@@ -152,12 +156,15 @@ class LlamaR2T2 implements CaptionEngine {
   @override
   String feed(Float32List pcm) {
     if(pcm.isEmpty) return '';
-    final p=calloc<f.Float>(pcm.length);
-    try {
-      p.asTypedList(pcm.length).setAll(0,pcm);
-      return _read(lib.lookupFunction<S Function(H,f.Pointer<f.Float>,f.Int32),S Function(H,f.Pointer<f.Float>,int)>('lc_llama_feed')(_handle,p,pcm.length));
-    } finally { calloc.free(p); }
+    if(pcm.length>_pcmCapacity){
+      final next=calloc<f.Float>(pcm.length);
+      if(_pcmBuffer!=f.nullptr)calloc.free(_pcmBuffer);
+      _pcmBuffer=next;_pcmCapacity=pcm.length;
+    }
+    _pcmBuffer.asTypedList(pcm.length).setAll(0,pcm);
+    return _read(_feedNative(_handle,_pcmBuffer,pcm.length));
   }
+  String poll()=>_read(_pollNative(_handle));
   void cancel(){if(_handle!=f.nullptr)lib.lookupFunction<f.Void Function(H),void Function(H)>('lc_llama_cancel')(_handle);}
   String timing(){
     final t=lib.lookupFunction<f.Double Function(H,f.Int32),double Function(H,int)>('lc_llama_timing');
@@ -171,5 +178,6 @@ class LlamaR2T2 implements CaptionEngine {
       lib.lookupFunction<f.Void Function(H),void Function(H)>('lc_llama_close')(_handle);
       _handle=f.nullptr;
     }
+    if(_pcmBuffer!=f.nullptr){calloc.free(_pcmBuffer);_pcmBuffer=f.nullptr;_pcmCapacity=0;}
   }
 }
