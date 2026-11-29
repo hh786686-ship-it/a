@@ -2,6 +2,10 @@
 #include <algorithm>
 #include <future>
 #include <chrono>
+#include <atomic>
+#include <thread>
+#include <mutex>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -29,13 +33,24 @@ struct Engine {
     int dim=0,nv=0,pos=0;
     bool started=false;
     int projection=0;
-    bool parallel_head=false, ended=false;
+    bool parallel_head=false, pipeline=false, ended=false;
     int last_samples=-1;
-    double encoder_ms=0,prefill_ms=0,generate_ms=0;
+    std::atomic<double> encoder_ms{0},prefill_ms{0},generate_ms{0};
+    struct Encoded { std::vector<float> data; int frames=0, samples=0; };
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::thread encoder_thread, decoder_thread;
+    bool closing=false, cancelled=false, encoder_done=false;
+    int requested=0, encoded_samples=0;
+    std::unique_ptr<Encoded> ready, last_encoded;
+    std::string snapshot, pipeline_error;
+    std::atomic<unsigned long> overlaps{0};
+    std::atomic<bool> decoding{false};
     std::vector<float> pcm,old_emb;
     std::vector<llama_token> head,tail,previous;
     std::string current,published;
     ~Engine(){
+        stop_pipeline(false);
         if(ctx)llama_free(ctx);
         if(model)llama_model_free(model);
         if(audio&&free_audio)free_audio(audio);
@@ -94,37 +109,37 @@ struct Engine {
         else {llama_memory_clear(llama_get_memory(ctx),false);pos=0;}
         pcm.clear();old_emb.clear();previous.clear();current.clear();published.clear();started=true;ended=false;last_samples=-1;
     }
-    void recognize(bool final){
-        if(pcm.empty())return;
-        if(final && ended && last_samples==int(pcm.size())) {
+    using Clock=std::chrono::steady_clock;
+    static double elapsed(Clock::time_point t){return std::chrono::duration<double,std::milli>(Clock::now()-t).count();}
+    Encoded encode_snapshot(const std::vector<float>& input){
+        auto t=Clock::now();
+        int frames=0,ed=0;
+        std::unique_ptr<float,decltype(&std::free)> e(encode(audio,input.data(),int(input.size()),&frames,&ed),std::free);
+        encoder_ms.store(elapsed(t));
+        if(!e||frames<=0||ed!=dim)throw std::runtime_error("audio encoder failed");
+        Encoded result;result.frames=frames;result.samples=int(input.size());
+        result.data.assign(e.get(),e.get()+size_t(frames)*dim);return result;
+    }
+    void decode_encoded(const Encoded&enc,bool final){
+        if(final && ended && last_samples==enc.samples){
             if(current.rfind(published,0)==0)published=current;
             return;
         }
-        using Clock=std::chrono::steady_clock;
-        auto ms=[](auto t){return std::chrono::duration<double,std::milli>(Clock::now()-t).count();};
+        auto ms=[](auto t){return elapsed(t);};
         const auto projection_before=lc_projection_calls();
-        int frames=0,ed=0;
-        auto encode_job=[&](){auto t=Clock::now();auto*p=encode(audio,pcm.data(),int(pcm.size()),&frames,&ed);encoder_ms=ms(t);return p;};
-        std::unique_ptr<float,decltype(&std::free)> e(nullptr,std::free);
-        prefill_ms=0;
-        if(pos==0 && parallel_head){
-            auto job=std::async(std::launch::async,encode_job);
-            auto t=Clock::now();
-            try {batch(head.data(),nullptr,int(head.size()),false);} catch (...) {std::free(job.get());throw;}
-            prefill_ms=ms(t);e.reset(job.get());
-        }else e.reset(encode_job());
         auto prefill_start=Clock::now();
-        if(!e||frames<=0||ed!=dim)throw std::runtime_error("audio encoder failed");
+        const int frames=enc.frames;const float* e=enc.data.data();
+        if(!e||frames<=0)throw std::runtime_error("audio encoder failed");
         int keep=0;
         while(keep<frames&&size_t(keep+1)*dim<=old_emb.size()&&
-              std::memcmp(e.get()+size_t(keep)*dim,old_emb.data()+size_t(keep)*dim,size_t(dim)*4)==0)keep++;
+              std::memcmp(e+size_t(keep)*dim,old_emb.data()+size_t(keep)*dim,size_t(dim)*4)==0)keep++;
         int retained=int(head.size())+keep;
         if(pos==0||!llama_memory_seq_rm(llama_get_memory(ctx),0,retained,-1)){
             llama_memory_clear(llama_get_memory(ctx),false);pos=0;keep=0;
             batch(head.data(),nullptr,int(head.size()),false);
         }else pos=retained;
-        if(frames>keep)batch(nullptr,e.get()+size_t(keep)*dim,frames-keep,false);
-        old_emb.assign(e.get(),e.get()+size_t(frames)*dim);
+        if(frames>keep)batch(nullptr,e+size_t(keep)*dim,frames-keep,false);
+        old_emb.assign(e,e+size_t(frames)*dim);
         auto suffix=tail;
         auto ids=previous;
         // Reference R2T2 rollback: keep prior stable prefix, regenerate the
@@ -132,7 +147,7 @@ struct Engine {
         if(ids.size()>2)ids.resize(ids.size()-2);else ids.clear();
         suffix.insert(suffix.end(),ids.begin(),ids.end());
         batch(suffix.data(),nullptr,int(suffix.size()),true);
-        prefill_ms+=ms(prefill_start);
+        prefill_ms.store(prefill_ms.load()+ms(prefill_start));
         auto generation_start=Clock::now();
         ended=false;
         for(int i=0;i<32;i++){
@@ -145,13 +160,102 @@ struct Engine {
             ids.push_back(id);batch(&id,nullptr,1,true);
         }
         if(projection && lc_projection_calls()==projection_before)throw std::runtime_error("Selected projection backend did not execute");
-        generate_ms=ms(generation_start);last_samples=int(pcm.size());
+        generate_ms=ms(generation_start);last_samples=enc.samples;
         previous=ids;current=decode_text(ids);
         if(final){if(current.rfind(published,0)==0)published=current;return;}
         if(ids.size()>2)ids.resize(ids.size()-2);else ids.clear();
         auto stable=decode_text(ids);
         if(stable.rfind(published,0)==0)published=stable;
     }
+    void recognize(bool final){
+        if(pcm.empty())return;
+        if(final&&ended&&last_samples==int(pcm.size())){
+            if(current.rfind(published,0)==0)published=current;return;
+        }
+        prefill_ms=0;
+        Encoded enc;
+        if(pos==0&&parallel_head){
+            auto job=std::async(std::launch::async,[&](){return encode_snapshot(pcm);});
+            auto t=Clock::now();
+            batch(head.data(),nullptr,int(head.size()),false);
+            prefill_ms=elapsed(t);enc=job.get();
+        }else enc=encode_snapshot(pcm);
+        decode_encoded(enc,final);
+    }
+    void fail_pipeline(const char* message){
+        std::lock_guard<std::mutex> lock(mutex);
+        pipeline_error=message;cancelled=true;cv.notify_all();
+    }
+    void start_pipeline(){
+        stop_pipeline(false);reset();
+        if(!pipeline)return;
+        {std::lock_guard<std::mutex> lock(mutex);
+         closing=false;cancelled=false;encoder_done=false;requested=0;encoded_samples=0;
+         ready.reset();last_encoded.reset();snapshot.clear();pipeline_error.clear();overlaps=0;}
+        encoder_thread=std::thread([this]{
+            try{
+                while(true){
+                    std::vector<float> input;
+                    {std::unique_lock<std::mutex> lock(mutex);
+                     cv.wait(lock,[&]{return cancelled||closing||requested>encoded_samples;});
+                     if(cancelled)break;
+                     if(requested<=encoded_samples&&closing)break;
+                     input=pcm;}
+                    if(decoding.load())++overlaps;
+                    auto result=std::make_unique<Encoded>(encode_snapshot(input));
+                    {std::lock_guard<std::mutex> lock(mutex);
+                     if(cancelled)break;
+                     encoded_samples=result->samples;ready=std::move(result);cv.notify_all();}
+                }
+            }catch(const std::exception&ex){fail_pipeline(ex.what());}
+            {std::lock_guard<std::mutex> lock(mutex);encoder_done=true;cv.notify_all();}
+        });
+        decoder_thread=std::thread([this]{
+            try{
+                // The invariant text prefix may run while the first audio snapshot encodes.
+                if(pos==0){auto t=Clock::now();batch(head.data(),nullptr,int(head.size()),false);prefill_ms=elapsed(t);}
+                while(true){
+                    std::unique_ptr<Encoded> enc;
+                    {std::unique_lock<std::mutex> lock(mutex);
+                     cv.wait(lock,[&]{return cancelled||ready||encoder_done;});
+                     if(cancelled)break;
+                     if(!ready&&encoder_done)break;
+                     enc=std::move(ready);}
+                    decoding=true;prefill_ms=0;
+                    decode_encoded(*enc,false);
+                    decoding=false;
+                    {std::lock_guard<std::mutex> lock(mutex);
+                     last_encoded=std::move(enc);snapshot=published;}
+                }
+                // Flush the final complete snapshot only after the encoder has drained.
+                bool finalize=false;
+                {std::lock_guard<std::mutex> lock(mutex);finalize=closing&&!cancelled;}
+                if(finalize&&last_encoded){prefill_ms=0;decode_encoded(*last_encoded,true);
+                    std::lock_guard<std::mutex> lock(mutex);snapshot=published;}
+            }catch(const std::exception&ex){decoding=false;fail_pipeline(ex.what());}
+        });
+    }
+    void stop_pipeline(bool drain){
+        if(!pipeline)return;
+        {std::lock_guard<std::mutex> lock(mutex);closing=true;if(!drain)cancelled=true;cv.notify_all();}
+        if(encoder_thread.joinable())encoder_thread.join();
+        if(decoder_thread.joinable())decoder_thread.join();
+    }
+    std::string push_pipeline(const float* input,int n){
+        std::lock_guard<std::mutex> lock(mutex);
+        if(!pipeline_error.empty())throw std::runtime_error(pipeline_error);
+        if(!started||closing||n<0||pcm.size()+size_t(n)>16000*12)throw std::runtime_error("invalid pipeline stream");
+        pcm.insert(pcm.end(),input,input+n);
+        requested=int(pcm.size());cv.notify_all();
+        return snapshot;
+    }
+    std::string finish_pipeline(){
+        stop_pipeline(true);
+        std::lock_guard<std::mutex> lock(mutex);
+        if(!pipeline_error.empty())throw std::runtime_error(pipeline_error);
+        return snapshot;
+    }
+
 };
 LC_EXPORT const char* lc_llama_error(){return last_error.c_str();}
 LC_EXPORT void* lc_llama_open(const char* path,int threads,int gpu_layers){
@@ -165,8 +269,9 @@ LC_EXPORT void* lc_llama_open(const char* path,int threads,int gpu_layers){
         if(!open||!e->encode||!e->free_audio)throw std::runtime_error("Crisp audio API unavailable");
         setenv("CRISP_AUDIO_WINDOWED_ATTN","1",1);
         setenv("LIVECHINESE_ACOUSTIC_CACHE","1",1);
-        e->parallel_head=gpu_layers==1000 && threads>=4;
-        if(gpu_layers==1000)gpu_layers=0;
+        e->pipeline=gpu_layers==1001;
+        e->parallel_head=(gpu_layers==1000||e->pipeline) && threads>=4;
+        if(gpu_layers==1000||gpu_layers==1001)gpu_layers=0;
         e->audio=open(path,e->parallel_head?threads/2:threads);if(!e->audio)throw std::runtime_error("Q3 audio open failed");
         llama_backend_init();
         if(gpu_layers<0){
@@ -186,20 +291,22 @@ LC_EXPORT void* lc_llama_open(const char* path,int threads,int gpu_layers){
     }catch(const std::exception&ex){last_error=ex.what();return nullptr;}
 }
 LC_EXPORT int lc_llama_start(void* p){
-    try{static_cast<Engine*>(p)->reset();return 0;}catch(const std::exception&ex){last_error=ex.what();return -1;}
+    try{static_cast<Engine*>(p)->start_pipeline();return 0;}catch(const std::exception&ex){last_error=ex.what();return -1;}
 }
 LC_EXPORT const char* lc_llama_feed(void*p,const float*pcm,int n){
     try{
         auto&e=*static_cast<Engine*>(p);
+        if(e.pipeline){static thread_local std::string out;out=e.push_pipeline(pcm,n);return out.c_str();}
         if(!e.started||n<0||e.pcm.size()+size_t(n)>16000*12)throw std::runtime_error("invalid stream size");
         e.pcm.insert(e.pcm.end(),pcm,pcm+n);e.recognize(false);return e.published.c_str();
     }catch(const std::exception&ex){last_error=ex.what();return nullptr;}
 }
 LC_EXPORT const char* lc_llama_finish(void*p){
-    try{auto&e=*static_cast<Engine*>(p);e.recognize(true);return e.published.c_str();}
+    try{auto&e=*static_cast<Engine*>(p);if(e.pipeline){static thread_local std::string out;out=e.finish_pipeline();return out.c_str();}e.recognize(true);return e.published.c_str();}
     catch(const std::exception&ex){last_error=ex.what();return nullptr;}
 }
 LC_EXPORT void lc_llama_close(void*p){delete static_cast<Engine*>(p);}
 LC_EXPORT unsigned long lc_llama_projection_calls(){return lc_projection_calls();}
 
-LC_EXPORT double lc_llama_timing(void*p,int stage){auto&e=*static_cast<Engine*>(p);return stage==0?e.encoder_ms:stage==1?e.prefill_ms:e.generate_ms;}
+LC_EXPORT double lc_llama_timing(void*p,int stage){auto&e=*static_cast<Engine*>(p);return stage==0?e.encoder_ms.load():stage==1?e.prefill_ms.load():stage==2?e.generate_ms.load():double(e.overlaps.load());}
+LC_EXPORT void lc_llama_cancel(void*p){static_cast<Engine*>(p)->stop_pipeline(false);}
