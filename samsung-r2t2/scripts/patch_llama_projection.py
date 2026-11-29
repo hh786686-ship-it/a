@@ -18,6 +18,7 @@ extern void lc_projection_plan_end(const struct ggml_tensor *,const struct ggml_
 extern int lc_projection_gpu_succeeded(void);
 extern int lc_projection_gpu_run(const struct ggml_tensor *,const struct ggml_tensor *,struct ggml_tensor *);
 extern int lc_projection_run(const struct ggml_tensor *,const struct ggml_tensor *,struct ggml_tensor *);
+extern void lc_projection_prepare(const struct ggml_tensor *);
 extern void lc_projection_packed_run(const struct ggml_tensor *,const struct ggml_tensor *,struct ggml_tensor *,int,int);
 '''+marker)
 start=s.index(marker)
@@ -35,6 +36,8 @@ s=s[:at]+'''    // All worker threads take the same branch. The selected backend
         src0->ne[0] >= 256 && src0->ne[1] >= 64 &&
         ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst)) {
         if (src0->type == GGML_TYPE_Q3_K && src0->ne[0] % 256 == 0) {
+            if (params->ith == 0) lc_projection_prepare(src1);
+            ggml_barrier(params->threadpool);
             if (lc_projection_adaptive() && src1->ne[1] <= 16) {
                 if (params->ith == 0) lc_projection_plan_begin(src0,src1);
                 ggml_barrier(params->threadpool);

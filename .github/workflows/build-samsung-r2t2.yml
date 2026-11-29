@@ -17,6 +17,7 @@ on:
       - 'samsung-r2t2/scripts/patch_incremental_mel.py'
       - 'samsung-r2t2/scripts/patch_acoustic_graph_cache.py'
       - 'samsung-r2t2/scripts/patch_incremental_conv.py'
+      - 'samsung-r2t2/scripts/patch_fft_twiddles.py'
       - 'samsung-r2t2/scripts/patch_fixed_kv_graph.py'
       - 'samsung-r2t2/scripts/patch_native_op_placement.py'
       - 'samsung-r2t2/native_llama/mobile_bridge.cpp'
@@ -103,6 +104,7 @@ jobs:
           python3 scripts/patch_incremental_mel.py /tmp/crispasr-vulkan
           python3 scripts/patch_acoustic_graph_cache.py /tmp/crispasr-vulkan
           python3 scripts/patch_incremental_conv.py /tmp/crispasr-vulkan
+          python3 scripts/patch_fft_twiddles.py /tmp/crispasr-vulkan
           spirv_config="$(dpkg -L spirv-headers | grep -iE '/spirv-headers(config|-config)[.]cmake' | head -1)"
           test -f "$spirv_config"
           # Use recent Khronos headers, isolated from host libc headers.

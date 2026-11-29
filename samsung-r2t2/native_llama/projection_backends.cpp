@@ -82,6 +82,9 @@ std::vector<float> placement_scratch;
 std::atomic<bool> gpu_succeeded{false};
 using Repacked=std::vector<lc_q3::RepackedBlock>;
 std::mutex repack_mutex;
+std::vector<float> shared_activation;
+std::vector<lc_q3::Activation16> shared_quant;
+bool shared_quant_valid=false;
 std::unordered_map<const void*,std::shared_ptr<const Repacked>> repacked;
 size_t repacked_bytes=0;
 constexpr size_t repack_budget=32*1024*1024;
@@ -174,6 +177,21 @@ extern "C" int lc_projection_gpu_run(const ggml_tensor*w,const ggml_tensor*x,ggm
     }catch(const std::exception&){gpu.reset();}
     return 0;
 }
+extern "C" void lc_projection_prepare(const ggml_tensor*x){
+    shared_quant_valid=false;
+    const char*opt=std::getenv("LIVECHINESE_Q3_SDOT");
+    if(!opt||*opt!='1')return;
+    const auto n=size_t(x->ne[0])*x->ne[1];
+    if(!n||n%16||n>1024*1024)return;
+    const auto*src=static_cast<const float*>(x->data);
+    try{
+        if(shared_activation.size()!=n||std::memcmp(shared_activation.data(),src,n*sizeof(float))!=0){
+            shared_activation.assign(src,src+n);
+            shared_quant.resize(n/16);lc_q3::quantize(src,shared_quant.data(),int(n));
+        }
+        shared_quant_valid=true;
+    }catch(const std::bad_alloc&){shared_activation.clear();shared_quant.clear();}
+}
 extern "C" void lc_projection_packed_run(const ggml_tensor*w,const ggml_tensor*x,ggml_tensor*y,int ith,int nth){
     const int k=int(w->ne[0]),n=int(w->ne[1]),m=int(x->ne[1]);
     const auto*src=static_cast<const float*>(x->data);auto*dst=static_cast<float*>(y->data);
@@ -181,18 +199,22 @@ extern "C" void lc_projection_packed_run(const ggml_tensor*w,const ggml_tensor*x
     const char* opt=std::getenv("LIVECHINESE_Q3_SDOT");
     const bool sdot=opt&&*opt=='1';
     static thread_local std::vector<lc_q3::Activation16> qa;
-    if(sdot){qa.resize(size_t(m)*k/16);lc_q3::quantize(src,qa.data(),m*k);}
+    if(sdot&&!shared_quant_valid){qa.resize(size_t(m)*k/16);lc_q3::quantize(src,qa.data(),m*k);}
+    const auto*quant=shared_quant_valid?shared_quant.data():qa.data();
     auto rp=(selected==6&&m==1&&!sdot)?get_repacked(w):std::shared_ptr<const Repacked>{};
     for(int j=begin;j<end;j++){
+#if defined(__GNUC__) || defined(__clang__)
+        if(j+2<end)__builtin_prefetch(static_cast<const uint8_t*>(w->data)+size_t(j+2)*w->nb[1],0,1);
+#endif
         const auto*row=static_cast<const uint8_t*>(w->data)+size_t(j)*w->nb[1];
         if(rp)dst[j]=lc_q3::repacked_dot(rp->data()+size_t(j)*(k/256),src,k);
-        else if(sdot){for(int i=0;i<m;i++)dst[size_t(i)*n+j]=lc_q3::dot_sdot(row,qa.data()+size_t(i)*k/16,k);}
+        else if(sdot){for(int i=0;i<m;i++)dst[size_t(i)*n+j]=lc_q3::dot_sdot(row,quant+size_t(i)*k/16,k);}
         else if(m>=4)lc_q3::panel_dot(row,src,dst+j,k,m,n);
         else for(int i=0;i<m;i++)dst[size_t(i)*n+j]=lc_q3::dot(row,src+size_t(i)*k,k);
     }
     if(ith==0){++packed_calls;++calls;}
 }
-extern "C" void lc_projection_close(){selected=0;gpu.reset();ort.reset();repacked.clear();repacked_bytes=0;placement.clear();placement_scratch.clear();failure.clear();}
+extern "C" void lc_projection_close(){selected=0;gpu.reset();ort.reset();repacked.clear();repacked_bytes=0;placement.clear();placement_scratch.clear();shared_activation.clear();shared_quant.clear();shared_quant_valid=false;failure.clear();}
 extern "C" int lc_projection_open(int mode,int nthreads){
     lc_projection_close();calls=0;packed_calls=0;runtime_calls=0;threads=std::max(1,nthreads);selected=mode;
     try{

@@ -15,9 +15,15 @@ inline float half(uint16_t h){
 inline int scale(const uint8_t*b,int g){
     return int(((b[96+g%8]>>(4*(g/8)))&15)|(((b[104+g%4]>>(2*(g/4)))&3)<<4))-32;
 }
+inline void prefetch_row(const uint8_t*row,int remaining){
+#if defined(__GNUC__) || defined(__clang__)
+    if(remaining>4)__builtin_prefetch(row+440,0,1);
+#endif
+}
 inline float dot(const uint8_t*row,const float*x,int k){
     float sum=0;
     for(int base=0;base<k;base+=256,row+=110){
+        prefetch_row(row,(k-base)/256);
         const float d=half(uint16_t(row[108])|(uint16_t(row[109])<<8));
 #if defined(__aarch64__) && defined(__ARM_NEON)
         float32x4_t acc=vdupq_n_f32(0);
@@ -69,6 +75,7 @@ inline int code(const uint8_t*row,int i){
 inline float dot_sdot(const uint8_t*row,const Activation16*x,int k){
     float sum=0;
     for(int base=0;base<k/256;base++,row+=110){
+        prefetch_row(row,k/256-base);
         float d=half(uint16_t(row[108])|(uint16_t(row[109])<<8));
         for(int g=0;g<16;g++){
             int i=g*16;const auto&a=x[base*16+g];int total=0;
@@ -76,7 +83,14 @@ inline float dot_sdot(const uint8_t*row,const Activation16*x,int k){
             const uint8x16_t ql=vandq_u8(vshlq_u8(vld1q_u8(row+32+(i/128)*32+i%32),vdupq_n_s8(-2*((i/32)%4))),vdupq_n_u8(3));
             const uint8x16_t qh=vandq_u8(vshlq_u8(vld1q_u8(row+i%32),vdupq_n_s8(-(i/32))),vdupq_n_u8(1));
             const int8x16_t q=vreinterpretq_s8_u8(vsubq_u8(ql,vshlq_n_u8(veorq_u8(qh,vdupq_n_u8(1)),2)));
-            total=vaddvq_s32(vdotq_s32(vdupq_n_s32(0),q,vld1q_s8(a.q)));
+            int32x4_t accum=vdupq_n_s32(0);
+            const int8x16_t act=vld1q_s8(a.q);
+#if defined(__clang__) || defined(__GNUC__)
+            asm("sdot %0.4s, %1.16b, %2.16b" : "+w"(accum) : "w"(q), "w"(act));
+#else
+            accum=vdotq_s32(accum,q,act);
+#endif
+            total=vaddvq_s32(accum);
 #else
             for(int j=0;j<16;j++)total+=code(row,i+j)*a.q[j];
 #endif
