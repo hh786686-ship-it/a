@@ -1,0 +1,59 @@
+name: Full MNN and TVM Q3 speech decoder references
+on:
+  workflow_dispatch:
+  push:
+    branches: [build-r2t2-samsung-a16-20261124]
+    paths:
+      - '.github/workflows/validate-r2t2-mnn-tvm-full.yml'
+      - 'samsung-r2t2/scripts/full_mnn_tvm_q3_decoder.py'
+      - 'samsung-r2t2/scripts/full_onnx_q3_decoder.py'
+permissions:
+  contents: read
+jobs:
+  full-decoder:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: [mnn, tvm]
+    env:
+      R2T2_DECODER_BACKEND: ${{ matrix.backend }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Prepare original checkpoint and reference audio
+        run: |
+          if [[ "$R2T2_DECODER_BACKEND" == mnn ]]; then
+            pip install 'numpy<2' gguf onnx onnxruntime tokenizers MNN
+          else
+            pip install numpy gguf onnx onnxruntime tokenizers 'apache-tvm==0.27.0.post1'
+          fi
+          sudo apt-get update
+          sudo apt-get install -y ninja-build espeak-ng ffmpeg
+          curl -fL --retry 3 https://github.com/hh786686-ship-it/a/releases/download/samsung-r2t2-a16-v0.24.0/confucius4-r2t2-q3_k.gguf -o /tmp/original.gguf
+          echo '95f7fb5d4d2d52abbfbb86157a7cbdff0ac58be4c983a3fb40c89fbe0fcf86cb  /tmp/original.gguf' | sha256sum -c -
+          curl -fL --retry 3 https://huggingface.co/netease-youdao/Confucius4-R2T2/resolve/main/tokenizer.json -o /tmp/tokenizer.json
+          espeak-ng -v cmn -w /tmp/mandarin.wav '你好，今天天气很好。'
+          ffmpeg -v error -i /tmp/mandarin.wav -ar 16000 -ac 1 -f f32le /tmp/mandarin.pcm
+      - name: Build original Q3 audio encoder
+        run: |
+          git clone --depth 1 --branch v0.8.55 --recurse-submodules --shallow-submodules https://github.com/CrispStrobe/CrispASR.git /tmp/crisp
+          cp samsung-r2t2/native_llama/encoder.cpp /tmp/crisp/lc_encoder.cpp
+          printf '\nadd_executable(lc_encoder lc_encoder.cpp)\ntarget_link_libraries(lc_encoder PRIVATE crisp_audio)\n' >> /tmp/crisp/CMakeLists.txt
+          cmake -S /tmp/crisp -B /tmp/crisp/build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DCRISPASR_BUILD_TESTS=OFF -DCRISPASR_BUILD_EXAMPLES=OFF -DCRISPASR_BUILD_SERVER=OFF -DGGML_VULKAN=OFF -DGGML_CUDA=OFF
+          cmake --build /tmp/crisp/build --target lc_encoder -j 2
+          encoder=$(find /tmp/crisp/build -type f -name lc_encoder -perm -u+x | head -1)
+          test -n "$encoder"
+          "$encoder" /tmp/original.gguf /tmp/mandarin.pcm /tmp/embeddings.bin
+      - name: Execute every decoder layer and generate transcript
+        run: |
+          time python3 samsung-r2t2/scripts/full_mnn_tvm_q3_decoder.py /tmp/original.gguf /tmp/embeddings.bin /tmp/tokenizer.json /tmp/transcript.txt --max-tokens 16
+          python3 - <<'PY'
+          import pathlib,re
+          s=pathlib.Path('/tmp/transcript.txt').read_text()
+          assert re.search(r'[\u3400-\u9fff]',s),repr(s)
+          print('Mandarin output present; mobile acceleration not established')
+          PY

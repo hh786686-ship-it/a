@@ -118,10 +118,10 @@ class Decoder:
         if not np.isfinite(logits).all(): raise RuntimeError("nonfinite logits")
         return logits
 
-def main():
+def main(decoder_factory=Decoder):
     p=argparse.ArgumentParser()
     p.add_argument("model");p.add_argument("embeddings");p.add_argument("tokenizer");p.add_argument("output");p.add_argument("--max-tokens",type=int,default=24)
-    a=p.parse_args();d=Decoder(a.model);tok=Tokenizer.from_file(a.tokenizer)
+    a=p.parse_args();d=decoder_factory(a.model);tok=Tokenizer.from_file(a.tokenizer)
     with open(a.embeddings,"rb") as f:
         frames,dim=struct.unpack("<ii",f.read(8));emb=np.frombuffer(f.read(),dtype="<f4").reshape(frames,dim)
     assert dim==d.d
