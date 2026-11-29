@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'alternative_r2t2.dart';
 import 'dart:convert';
 import 'dart:ffi' as ffi;
 import 'package:ffi/ffi.dart';
@@ -102,6 +103,7 @@ void recognitionWorker(SendPort parent) async {
   final inbox = ReceivePort();
   parent.send(inbox.sendPort);
   CrispasrSession? session;
+  AlternativeR2T2? alternative;
   int activeRun = -1;
   StreamingSession? nativeStream;
   int streamSamples = 0;
@@ -121,7 +123,14 @@ void recognitionWorker(SendPort parent) async {
     if (message is Map && message['op'] == 'load') {
       closeStream();
       try {
-        session?.close();
+        session?.close(); session=null;
+        alternative?.close(); alternative=null;
+        final alt=message['alternative'] as String? ?? '';
+        if (alt.isNotEmpty) {
+          alternative=AlternativeR2T2.open(message['alternativePath'] as String,alt,message['threads'] as int? ?? 4);
+          parent.send({'type':'ready','kind':1,'nnapi':false});
+          continue;
+        }
         final layers = message['layers'] as int? ?? 0;
         nativeEnabled = layers == 0 && (message['onnxPath'] as String? ?? '').isEmpty;
         setNativeEnv('LIVECHINESE_ACOUSTIC_CACHE', nativeEnabled ? '1' : '0');
@@ -160,11 +169,12 @@ void recognitionWorker(SendPort parent) async {
     } else if (message is Map && message['op'] == 'start') {
       final run = message['run'] as int;
       try {
-        if (session == null) throw StateError('Load the model first.');
+        if (session == null && alternative == null) throw StateError('Load the model first.');
         closeStream();
         activeRun = run;
         noiseFloor = 0.0000001;
-        if (nativeEnabled) nativeStream = session!.openStream(stepMs: 800, lengthMs: 12000, language: 'zh');
+        if (alternative != null) { alternative!.start(); }
+        else if (nativeEnabled) nativeStream = session!.openStream(stepMs: 800, lengthMs: 12000, language: 'zh');
         parent.send({'type': 'started', 'run': run});
       } catch (e) {
         closeStream();
@@ -172,7 +182,7 @@ void recognitionWorker(SendPort parent) async {
       }
     } else if (message is Map && message['op'] == 'audio') {
       final run = message['run'] as int;
-      if (run != activeRun || session == null) continue;
+      if (run != activeRun || (session == null && alternative == null)) continue;
       try {
         final data = message['pcm'] as Uint8List;
         final n = data.length ~/ 2;
@@ -190,7 +200,17 @@ void recognitionWorker(SendPort parent) async {
         for (final sample in pcm) { peak = math.max(peak, sample.abs()); }
         final speech = mean >= math.max(0.000004, noiseFloor * 4) || (peak >= 0.025 && mean >= 0.000001);
         if (!speech) noiseFloor = noiseFloor * 0.9 + mean * 0.1;
-        if (nativeStream != null) {
+        if (alternative != null) {
+          if (streamSamples == 0 && !speech) {
+            parent.send({'type':'processed','run':run,'bytes':data.length,'ms':watch.elapsedMilliseconds,'speech':false});
+            continue;
+          }
+          streamText=alternative!.feed(pcm); streamSamples+=n;
+          if (streamSamples >= 128000 || (!speech && streamSamples >= 16000)) {
+            committedText+=alternative!.finish(); alternative!.start(); streamSamples=0; streamText='';
+          }
+          parent.send({'type':'cumulativeCaption','run':run,'text':committedText+streamText});
+        } else if (nativeStream != null) {
           // Ignore leading silence, but retain pauses inside an utterance.
           if (streamSamples == 0 && !speech) {
             parent.send({'type':'processed','run':run,'bytes':data.length,'ms':watch.elapsedMilliseconds,'speech':false});
@@ -241,7 +261,7 @@ void recognitionWorker(SendPort parent) async {
       parent.send({'type': 'stopped', 'run': run});
     } else if (message == 'shutdown') {
       closeStream();
-      try { session?.close(); } catch (_) {}
+      try { session?.close(); alternative?.close(); } catch (_) {}
       break;
     }
   }
@@ -326,6 +346,22 @@ class _LiveCaptionsState extends State<LiveCaptions> {
   bool _loadingModel = false;
   int _gpuLayers = 0;
   bool _useQ3 = true;
+  String _alternative = '';
+  Future<String> _prepareAlternative(File model) async {
+    if (!_useQ3) throw StateError('Alternative engine requires the original Q3 model');
+    final dir=Directory('${model.parent.path}/alternative-r2t2');
+    await dir.create(recursive:true);
+    final link=Link('${dir.path}/$q3File');
+    if(await link.exists()) await link.delete();
+    await link.create(model.path);
+    for(final name in ['config.json','generation_config.json','tokenizer.json','preprocessor_config.json','processor_config.json','vocab.json','merges.txt','tokenizer_config.json']) {
+      final target=File('${dir.path}/$name');
+      try { final data=await rootBundle.load('assets/r2t2_metadata/$name'); await target.writeAsBytes(data.buffer.asUint8List(data.offsetInBytes,data.lengthInBytes),flush:true); }
+      catch (_) { if(await target.exists()) await target.delete(); }
+    }
+    if(!await File('${dir.path}/config.json').exists()) throw StateError('Alternative engine metadata not bundled');
+    return dir.path;
+  }
   bool _useOnnx = false;
   bool _useNnapi = false;
   bool _downloadEncoder = false;
@@ -383,7 +419,7 @@ class _LiveCaptionsState extends State<LiveCaptions> {
       setState(() {
         _checkingRecovery = false;
         if(diagnosticInterrupted) _status = 'Previous accelerator diagnostic interrupted at: $diagnosticStage. No hardware result confirmed.';
-        if (interrupted) { _gpuLayers = 0; _useOnnx = false; _useNnapi = false; _status = 'Previous experimental load interrupted. CPU selected for safe recovery.'; }
+        if (interrupted) { _alternative=''; _gpuLayers = 0; _useOnnx = false; _useNnapi = false; _status = 'Previous experimental load interrupted. CPU selected for safe recovery.'; }
       });
       await _clearLoadMarker();
     });
@@ -713,13 +749,14 @@ class _LiveCaptionsState extends State<LiveCaptions> {
     final layers = _gpuLayers;
     setState(() => _status = 'Loading model ($layers GPU layers)…');
     try {
-      if (layers > 0 || _useOnnx) await _loadMarker!.writeAsString('experimental', flush: true);
+      final alternativePath = _alternative.isEmpty ? '' : await _prepareAlternative(model);
+      if (layers > 0 || _useOnnx || _alternative.isNotEmpty) await _loadMarker!.writeAsString('experimental', flush: true);
       _updates = ReceivePort();
       _worker = await Isolate.spawn(recognitionWorker, _updates!.sendPort, onError: _updates!.sendPort, onExit: _updates!.sendPort);
       _updates!.listen((message) {
         if (message is SendPort) {
           _send = message;
-          _send!.send({'op': 'load', 'path': model.path, 'layers': layers, 'threads': _cpuThreads, 'compact': _compactCache, 'cpuCache': _cpuCache, 'encoderGpu': _encoderGpu, 'outputGpu': _outputGpu, 'flash': _flashAttention, 'onnxPath': encoderPath?.path ?? '', 'nnapi': _useOnnx && _useNnapi});
+          _send!.send({'op': 'load', 'alternative': _alternative, 'alternativePath': alternativePath, 'path': model.path, 'layers': layers, 'threads': _cpuThreads, 'compact': _compactCache, 'cpuCache': _cpuCache, 'encoderGpu': _encoderGpu, 'outputGpu': _outputGpu, 'flash': _flashAttention, 'onnxPath': encoderPath?.path ?? '', 'nnapi': _useOnnx && _useNnapi});
         } else if ((message == null || message is List) && mounted) {
           _micSub?.cancel();
           unawaited(_recorder.stop());
@@ -731,7 +768,7 @@ class _LiveCaptionsState extends State<LiveCaptions> {
           switch (message['type']) {
             case 'ready':
               unawaited(_clearLoadMarker());
-              setState(() { _loadingModel = false; _loaded = true; _status = _useOnnx ? (message['nnapi'] == true ? 'NNAPI provider enabled + CPU decoder. Actual hardware placement unverified.' : 'ONNX CPU encoder + GGUF decoder ready.') : (layers > 0 ? '$layers GPU layers requested. Tap Start listening.' : 'CPU mode ready. Tap Start listening.'); });
+              setState(() { _loadingModel = false; _loaded = true; _status = message['kind']==1 ? 'Alternative audio.cpp $_alternative ready. Tap Start listening.' : _useOnnx ? (message['nnapi'] == true ? 'NNAPI provider enabled + CPU decoder. Actual hardware placement unverified.' : 'ONNX CPU encoder + GGUF decoder ready.') : (layers > 0 ? '$layers GPU layers requested. Tap Start listening.' : 'CPU mode ready. Tap Start listening.'); });
               break;
             case 'started':
               setState(() => _status = 'Listening to phone speaker…');
@@ -876,6 +913,7 @@ class _LiveCaptionsState extends State<LiveCaptions> {
         )),
         const SizedBox(height: 15),
         if (!_loaded && !_loadingModel && _updates == null && !_checkingRecovery)
+          DropdownButton<String>(dropdownColor: const Color(0xff243044), value: _alternative, style: const TextStyle(color: Colors.white), items: const [DropdownMenuItem(value:'',child:Text('CrispASR (default)')),DropdownMenuItem(value:'cpu',child:Text('audio.cpp CPU (experimental)')),DropdownMenuItem(value:'vulkan',child:Text('audio.cpp Vulkan (experimental)'))], onChanged: (_loaded || _loadingModel || _downloading || _transferring) ? null : (v) { if(v!=null) setState(() { _alternative=v; if(v.isNotEmpty) { _useQ3=true; _modelVerified=false; _useOnnx=false; _useNnapi=false; _gpuLayers=0; } }); }),
           SwitchListTile(title: const Text('Use smaller Q3 model (off = original Q4)', style: TextStyle(color: Colors.white)), value: _useQ3, onChanged: (_loaded || _loadingModel || _downloading || _transferring || _checkingRecovery) ? null : (v) => setState(() { _useQ3 = v; _modelVerified = false; _progress = 0; _status = 'Model changed. Download or load the selected model.'; })),
           DropdownButton<int>(dropdownColor: const Color(0xff243044), value: _gpuLayers, style: const TextStyle(color: Colors.white), items: const [DropdownMenuItem(value: 0, child: Text('CPU only')), DropdownMenuItem(value: 1, child: Text('GPU 1 layer')), DropdownMenuItem(value: 2, child: Text('GPU 2 layers (default)')), DropdownMenuItem(value: 3, child: Text('GPU 3 layers')), DropdownMenuItem(value: 4, child: Text('GPU 4 layers')), DropdownMenuItem(value: 6, child: Text('GPU 6 layers')), DropdownMenuItem(value: 8, child: Text('GPU 8 layers')), DropdownMenuItem(value: 12, child: Text('GPU 12 layers')), DropdownMenuItem(value: 16, child: Text('GPU 16 layers'))], onChanged: (v) { if (v != null) setState(() => _gpuLayers = v); }),
         if (!_loaded && !_loadingModel && _updates == null && !_checkingRecovery) ...[

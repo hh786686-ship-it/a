@@ -97,6 +97,39 @@ jobs:
           mkdir -p android/app/src/main/assets/licenses
           cp /tmp/crispasr-vulkan/LICENSE /tmp/crispasr-vulkan/THIRD_PARTY_NOTICES.txt android/app/src/main/assets/licenses/
           rm -rf /tmp/crispasr-vulkan
+      - name: Build alternative CPU and Vulkan runtime in isolation
+        working-directory: samsung-r2t2
+        run: |
+          set -euo pipefail
+          sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          git clone https://github.com/0xShug0/audio.cpp.git /tmp/audiocpp
+          git -C /tmp/audiocpp checkout 1cffad9909ca6fe81472d2755fe09a0bd57255c7
+          git -C /tmp/audiocpp submodule update --init --recursive --depth 1
+          base=https://huggingface.co/netease-youdao/Confucius4-R2T2/resolve/main
+          for f in config.json generation_config.json tokenizer.json preprocessor_config.json processor_config.json vocab.json merges.txt tokenizer_config.json; do
+            curl -fsSL --retry 3 "$base/$f" -o "assets/r2t2_metadata/$f" || rm -f "assets/r2t2_metadata/$f"
+          done
+          test -s assets/r2t2_metadata/config.json
+          test -s assets/r2t2_metadata/generation_config.json
+          layout=$(python3 -c 'import json; print("thinker" if "thinker_config" in json.load(open("assets/r2t2_metadata/config.json")) else "hf")')
+          python3 scripts/patch_audiocpp_q3.py /tmp/audiocpp "$layout"
+          spirv_config="$(dpkg -L spirv-headers | grep -iE '/spirv-headers(config|-config)[.]cmake' | head -1)"
+          cmake -S /tmp/audiocpp -B /tmp/audiocpp/android -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$sdk/ndk/27.2.12479018/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-29 -DANDROID_STL=c++_static \
+            -DCMAKE_BUILD_TYPE=Release -DAUDIOCPP_DEPLOYMENT_BUILD=ON -DAUDIOCPP_BUILD_C_API=ON \
+            -DAUDIOCPP_BUILD_NATIVE_MODEL_MANAGER=OFF -DENGINE_ENABLE_NATIVE_CPU=OFF -DENGINE_ENABLE_OPENMP=OFF \
+            -DENGINE_ENABLE_METAL=OFF -DENGINE_ENABLE_CUDA=OFF -DENGINE_ENABLE_HIP=OFF -DENGINE_ENABLE_VULKAN=ON \
+            -DGGML_CPU_ARM_ARCH=armv8.2-a+dotprod -DVulkan_INCLUDE_DIR=/tmp/vulkan-headers/include \
+            -DCMAKE_CXX_FLAGS=-I/tmp/vulkan-headers/include -DCMAKE_C_FLAGS=-I/tmp/vulkan-headers/include \
+            -DSPIRV-Headers_DIR="$(dirname "$spirv_config")" -DCMAKE_FIND_ROOT_PATH_MODE_PACKAGE=BOTH -DVulkan_GLSLC_EXECUTABLE="$(command -v glslc)"
+          cmake --build /tmp/audiocpp/android --target audiocpp -j 2
+          dest="$PWD/android/app/src/main/jniLibs/arm64-v8a"
+          cp -L /tmp/audiocpp/android/bin/libaudiocpp.so "$dest/libaudiocpp.so"
+          "$sdk/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" --strip-debug "$dest/libaudiocpp.so"
+          readelf -h "$dest/libaudiocpp.so" | grep AArch64
+          cp /tmp/audiocpp/LICENSE android/app/src/main/assets/licenses/audio.cpp-LICENSE
+          rm -rf /tmp/audiocpp
       - name: Dependencies
         working-directory: samsung-r2t2
         run: flutter pub get
@@ -120,6 +153,7 @@ jobs:
           with zipfile.ZipFile(apk) as z:
               assert not any(n.endswith(".gguf") for n in z.namelist())
               assert "lib/arm64-v8a/libcrispasr.so" in z.namelist()
+              assert "lib/arm64-v8a/libaudiocpp.so" in z.namelist()
               assert "lib/arm64-v8a/libomp.so" in z.namelist()
               assert "lib/arm64-v8a/libggml-vulkan.so" in z.namelist()
               assert "lib/arm64-v8a/libonnxruntime.so" in z.namelist()
@@ -207,9 +241,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create samsung-r2t2-a16-v0.44.0 \
+          gh release create samsung-r2t2-a16-v0.45.0 \
             build/app/outputs/flutter-apk/app-release.apk#LiveChinese-R2T2-A16.apk \
             --target "$GITHUB_SHA" \
-            --title "Live Chinese R2T2 – Samsung A16 v0.44.0" \
-            --notes "Coalesced contiguous streaming backlog, leading silence rejection, fixed utterance gain, three-second queue bound, native streaming stage timing. Same Q3 model. Device speed not verified." \
+            --title "Live Chinese R2T2 – Samsung A16 v0.45.0" \
+            --notes "Experimental audio.cpp CPU/Vulkan integration alongside CrispASR; uses original Q3 weights via symlink. Device inference unverified." \
             --prerelease

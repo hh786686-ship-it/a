@@ -1,7 +1,7 @@
 name: r2t2_live_chinese
 description: Offline Mandarin companion subtitles for Samsung A16
 publish_to: none
-version: 0.44.0+44
+version: 0.45.0+45
 environment:
   sdk: '>=3.4.0 <4.0.0'
 dependencies:
@@ -17,3 +17,6 @@ dev_dependencies:
     sdk: flutter
 flutter:
   uses-material-design: true
+
+  assets:
+    - assets/r2t2_metadata/
