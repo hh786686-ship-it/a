@@ -9,6 +9,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
 import android.provider.Settings
 import android.content.pm.PackageManager
 import io.flutter.embedding.android.FlutterActivity
@@ -110,6 +111,10 @@ class MainActivity : FlutterActivity() {
                     }
                     "keepModelWarm", "startMicService", "stopMicService" -> {
                         try {
+                            if (Build.VERSION.SDK_INT >= 24 && call.method != "keepModelWarm") {
+                                val power = getSystemService(Context.POWER_SERVICE) as PowerManager
+                                if (power.isSustainedPerformanceModeSupported) window.setSustainedPerformanceMode(call.method == "startMicService")
+                            }
                             val intent = Intent(this, SubtitleOverlayService::class.java)
                             intent.action = when (call.method) {
                                 "startMicService" -> SubtitleOverlayService.ACTION_MIC

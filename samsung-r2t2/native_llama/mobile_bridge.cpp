@@ -31,10 +31,15 @@ extern "C" unsigned long lc_projection_runtime_calls();
 using OpenAudio=void*(*)(const char*,int);
 using EncodeAudio=float*(*)(void*,const float*,int,int*,int*);
 using FreeAudio=void(*)(void*);
+using ThreadsAudio=void(*)(void*,int);
 struct Engine {
     void *lib=nullptr,*audio=nullptr;
     EncodeAudio encode=nullptr;
     FreeAudio free_audio=nullptr;
+    ThreadsAudio set_audio_threads=nullptr;
+    int total_threads=4,initial_audio_threads=2;
+    std::atomic<int> requested_audio_threads{2};
+    bool verified_prefix=false;
     llama_model *model=nullptr;
     llama_context *ctx=nullptr;
     const llama_vocab *vocab=nullptr;
@@ -142,6 +147,7 @@ struct Engine {
     Encoded encode_snapshot(const std::vector<float>& input){
         auto t=Clock::now();
         int frames=0,ed=0;
+        if(set_audio_threads)set_audio_threads(audio,requested_audio_threads.load());
         std::unique_ptr<float,decltype(&std::free)> e(encode(audio,input.data(),int(input.size()),&frames,&ed),std::free);
         encoder_ms.store(elapsed(t));
         if(!e||frames<=0||ed!=dim)throw std::runtime_error("audio encoder failed");
@@ -195,6 +201,14 @@ struct Engine {
         if(status>=3){cool_checks=0;n=std::max(1,chosen_threads/2);}
         else if(status>=0&&status<=1){if(++cool_checks>=3){n=std::min(chosen_threads,n+1);cool_checks=0;}}
         else cool_checks=0;
+        if(pipeline&&set_audio_threads&&status<3){
+            const double a=encoder_ms.load(),d=prefill_ms.load()+generate_ms.load();
+            if(a>0&&d>0){
+                const int preferred=a>1.5*d?std::max(1,n-1):n;
+                n=preferred;
+            }
+        }
+        if(pipeline&&set_audio_threads)requested_audio_threads.store(std::max(1,std::min(initial_audio_threads+1,(status>=3?std::max(2,total_threads/2):total_threads)-n)));
         if(n!=applied_threads){llama_set_n_threads(ctx,n,n);applied_threads=n;}
     }
     llama_token greedy(int row=-1){
@@ -251,12 +265,46 @@ struct Engine {
         // Reference R2T2 rollback: keep prior stable prefix, regenerate the
         // provisional tail. Keep two tokens to tolerate UTF-8 boundary changes.
         if(ids.size()>2)ids.resize(ids.size()-2);else ids.clear();
-        suffix.insert(suffix.end(),ids.begin(),ids.end());
-        batch(suffix.data(),nullptr,int(suffix.size()),true);
+        bool prefix_ended=false;
+        if(verified_prefix&&!ids.empty()){
+            auto proposed=std::move(ids);ids.clear();
+            batch(suffix.data(),nullptr,int(suffix.size()),true);
+            // Verify batches of prior tokens using the current audio, not stale KV.
+            // A rejected suffix never enters the accepted transcript.
+            for(size_t off=0;off<proposed.size();){
+                const int count=int(std::min(size_t(16),proposed.size()-off));
+                auto expected=greedy();
+                if(expected!=proposed[off]){
+                    if(stop_token(expected))prefix_ended=true;
+                    else{ids.push_back(expected);batch(&expected,nullptr,1,true);}
+                    break;
+                }
+                const int start=pos;
+                batch(proposed.data()+off,nullptr,count,true,true);
+                int accepted=1;
+                for(;accepted<count;accepted++){
+                    expected=greedy(accepted-1);
+                    if(expected!=proposed[off+accepted])break;
+                }
+                ids.insert(ids.end(),proposed.begin()+off,proposed.begin()+off+accepted);
+                if(accepted<count){
+                    if(!llama_memory_seq_rm(llama_get_memory(ctx),0,start+accepted,-1))
+                        throw std::runtime_error("verified prefix rollback failed");
+                    pos=start+accepted;
+                    if(stop_token(expected))prefix_ended=true;
+                    else{ids.push_back(expected);batch(&expected,nullptr,1,true);}
+                    break;
+                }
+                off+=count;
+            }
+        }else{
+            suffix.insert(suffix.end(),ids.begin(),ids.end());
+            batch(suffix.data(),nullptr,int(suffix.size()),true);
+        }
         prefill_ms.store(prefill_ms.load()+ms(prefill_start));
         auto generation_start=Clock::now();
-        ended=false;
-        for(int i=0;i<32;){
+        ended=prefix_ended;
+        for(int i=0;i<32&&!ended;){
             const auto id=greedy();
             if(stop_token(id)){ended=true;break;}
             const bool probe=speculative_cooldown==0;
@@ -398,6 +446,7 @@ LC_EXPORT void* lc_llama_open(const char* path,int threads,int gpu_layers){
         auto open=reinterpret_cast<OpenAudio>(dlsym(e->lib,"lc_audio_open"));
         e->encode=reinterpret_cast<EncodeAudio>(dlsym(e->lib,"lc_audio_encode"));
         e->free_audio=reinterpret_cast<FreeAudio>(dlsym(e->lib,"lc_audio_free"));
+        e->set_audio_threads=reinterpret_cast<ThreadsAudio>(dlsym(e->lib,"lc_audio_set_threads"));
         if(!open||!e->encode||!e->free_audio)throw std::runtime_error("Crisp audio API unavailable");
         setenv("CRISP_AUDIO_WINDOWED_ATTN","1",1);
         setenv("LIVECHINESE_ACOUSTIC_CACHE","1",1);
@@ -408,9 +457,11 @@ LC_EXPORT void* lc_llama_open(const char* path,int threads,int gpu_layers){
         const bool fixed_cpu=gpu_layers==1019;
         const bool fixed_gpu=gpu_layers==1020;
         const bool native_ops=gpu_layers==1021;
+        const bool verified_stream=gpu_layers==1022;
+        e->verified_prefix=verified_stream;
         const bool fixed_graph=fixed_cpu||fixed_gpu;
         const bool full_resident=full_gpu||fixed_gpu;
-        e->speculative=speculative_stream||resident_stream||projection_auto||full_resident||fixed_cpu||native_ops;
+        e->speculative=speculative_stream||resident_stream||projection_auto||full_resident||fixed_cpu||native_ops||verified_stream;
         const bool combined=gpu_layers==1007;
         const bool fused_repacked=gpu_layers==1012;
         const bool vulkan_stream=gpu_layers==1013;
@@ -421,10 +472,10 @@ LC_EXPORT void* lc_llama_open(const char* path,int threads,int gpu_layers){
         const bool vulkan_q3=gpu_layers==1009||vulkan_stream;
         const bool fused_stream=gpu_layers==1010;
         const bool repacked_stream=gpu_layers==1011||fused_repacked;
-        e->adaptive=auto_layers||fused_repacked||vulkan_stream||sdot_stream||speculative_stream||projection_auto||full_resident||fixed_cpu||native_ops;
+        e->adaptive=auto_layers||fused_repacked||vulkan_stream||sdot_stream||speculative_stream||projection_auto||full_resident||fixed_cpu||native_ops||verified_stream;
         const bool sampler_mode=gpu_layers==1004||combined||fused_repacked||vulkan_stream;
         const bool fusion=gpu_layers==1005||fused_stream||fused_repacked;
-        const bool mel=gpu_layers==1006||combined||fused_stream||repacked_stream||vulkan_stream||sdot_stream||speculative_stream||resident_stream||projection_auto||full_resident||fixed_cpu||native_ops;
+        const bool mel=gpu_layers==1006||combined||fused_stream||repacked_stream||vulkan_stream||sdot_stream||speculative_stream||resident_stream||projection_auto||full_resident||fixed_cpu||native_ops||verified_stream;
         setenv("LIVECHINESE_Q3_FUSED",fusion?"1":"0",1);
         setenv("LIVECHINESE_INCREMENTAL_MEL",mel?"1":"0",1);
         setenv("LIVECHINESE_SIMD_MEL",mel?"1":"0",1);
@@ -439,10 +490,13 @@ LC_EXPORT void* lc_llama_open(const char* path,int threads,int gpu_layers){
         if(projection_auto)gpu_layers=-7;
         if(auto_layers||(!fused_repacked&&!vulkan_stream&&sampler_mode))gpu_layers=0;
         if(full_resident)gpu_layers=999;
-        e->pipeline=gpu_layers==1001||combined||fused_stream||repacked_stream||vulkan_stream||sdot_stream||speculative_stream||resident_stream||projection_auto||full_resident||fixed_cpu||native_ops;
+        e->pipeline=gpu_layers==1001||combined||fused_stream||repacked_stream||vulkan_stream||sdot_stream||speculative_stream||resident_stream||projection_auto||full_resident||fixed_cpu||native_ops||verified_stream;
         e->parallel_head=(gpu_layers==1000||e->pipeline) && threads>=4;
         if(gpu_layers==1000||gpu_layers==1001)gpu_layers=0;
-        e->audio=open(path,e->parallel_head?threads/2:threads);if(!e->audio)throw std::runtime_error("Q3 audio open failed");
+        e->total_threads=std::max(1,threads);
+        e->initial_audio_threads=e->parallel_head?std::max(1,threads/2):e->total_threads;
+        e->requested_audio_threads.store(e->initial_audio_threads);
+        e->audio=open(path,e->initial_audio_threads);if(!e->audio)throw std::runtime_error("Q3 audio open failed");
         setenv("LLAMA_GRAPH_REUSE_DISABLE","0",1);
         llama_backend_init();
         if(full_resident){
@@ -470,7 +524,7 @@ LC_EXPORT void* lc_llama_open(const char* path,int threads,int gpu_layers){
                 if(!e->model){loaded_layers=-1;return false;}
                 loaded_layers=layers;
             }
-            auto cp=llama_context_default_params();cp.offload_kqv=layers>0;cp.op_offload=layers>0;cp.n_ctx=fixed_graph?512:1024;cp.n_batch=128;cp.n_threads=nthreads;cp.n_threads_batch=nthreads;cp.no_perf=false;
+            auto cp=llama_context_default_params();cp.offload_kqv=layers>0;cp.op_offload=layers>0;cp.flash_attn_type=LLAMA_FLASH_ATTN_TYPE_AUTO;cp.n_ctx=fixed_graph?512:1024;cp.n_batch=128;cp.n_threads=nthreads;cp.n_threads_batch=nthreads;cp.no_perf=false;
             e->ctx=llama_init_from_model(e->model,cp);return e->ctx!=nullptr;
         };
         int nthreads=std::max(1,e->parallel_head?threads-threads/2:threads);
