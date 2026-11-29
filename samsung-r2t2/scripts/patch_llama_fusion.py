@@ -25,10 +25,9 @@ static bool lc_weight_ok(const ggml_tensor*w,const ggml_tensor*x) {
            (w->type==GGML_TYPE_Q3_K || w->type==GGML_TYPE_F32 ||
             ggml_get_type_traits(w->type)->to_float);
 }
-static void lc_fused_projection(ggml_tensor* dst,int ith,int nth,void*) {
+static void lc_projection_impl(ggml_tensor* dst,int ith,int nth,const float*input) {
     const auto*x=dst->src[0];
     int k=int(x->ne[0]),m=int(x->ne[1]),n=int(dst->ne[0]);
-    const float* input=static_cast<const float*>(x->data);
     auto*out=static_cast<float*>(dst->data);
     static thread_local std::vector<float> weight;
     weight.resize(k);
@@ -52,6 +51,36 @@ static void lc_fused_projection(ggml_tensor* dst,int ith,int nth,void*) {
         }
         offset+=rows;
     }
+}
+static void lc_fused_projection(ggml_tensor*dst,int ith,int nth,void*){
+    lc_projection_impl(dst,ith,nth,static_cast<const float*>(dst->src[0]->data));
+}
+// Fuse RMSNorm, affine weight and QKV projection. Keep a bounded private
+// activation scratch rather than materializing a separate graph tensor.
+static void lc_fused_normalized_qkv(ggml_tensor*dst,int ith,int nth,void*opaque){
+    const auto*x=dst->src[0],*w=dst->src[4];
+    const uint32_t bits=uint32_t(reinterpret_cast<uintptr_t>(opaque));
+    float eps;std::memcpy(&eps,&bits,sizeof(eps));
+    const int k=int(x->ne[0]),m=int(x->ne[1]);
+    const auto*in=static_cast<const float*>(x->data);
+    const auto*scale=static_cast<const float*>(w->data);
+    static thread_local std::vector<float> normalized;
+    normalized.resize(size_t(k)*m);
+    for(int t=0;t<m;t++){
+        const float*row=in+size_t(t)*k;
+        double sum=0;
+        for(int j=0;j<k;j++)sum+=double(row[j]*row[j]);
+        const float mean=float(sum/k);
+        const float gain=1.f/std::sqrt(mean+eps);
+        for(int j=0;j<k;j++)normalized[size_t(t)*k+j]=row[j]*gain*scale[j];
+    }
+    lc_projection_impl(dst,ith,nth,normalized.data());
+}
+static ggml_tensor*lc_norm_join(ggml_context*ctx,ggml_tensor*x,ggml_tensor*a,ggml_tensor*b,ggml_tensor*c,ggml_tensor*norm,float eps){
+    ggml_tensor*args[]={x,a,b,c,norm};
+    uint32_t bits;std::memcpy(&bits,&eps,sizeof(bits));
+    return ggml_custom_4d(ctx,GGML_TYPE_F32,a->ne[1]+b->ne[1]+c->ne[1],x->ne[1],1,1,
+                         args,5,lc_fused_normalized_qkv,GGML_N_TASKS_MAX,reinterpret_cast<void*>(uintptr_t(bits)));
 }
 // Fuse gate/up projections AND SwiGLU into one output operation for
 // original Q3 rows. The non-Q3 fallback retains the native graph operations.
@@ -117,7 +146,11 @@ new="""            const auto& l=model.layers[il];
             if(lc_fusion_enabled() && !l.wqkv && !l.wq_s && !l.wk_s && !l.wv_s &&
                !l.wq_b && !l.wk_b && !l.wv_b && hparams.f_clamp_kqv==0 &&
                lc_weight_ok(l.wq,cur) && lc_weight_ok(l.wk,cur) && lc_weight_ok(l.wv,cur)){
-                auto*qkv=lc_join(ctx0,cur,l.wq,l.wk,l.wv);
+                const bool merge_norm=inpL->type==GGML_TYPE_F32 && ggml_is_contiguous(inpL) &&
+                    inpL->ne[2]==1 && inpL->ne[3]==1 && l.attn_norm && l.attn_norm->type==GGML_TYPE_F32 &&
+                    ggml_is_contiguous(l.attn_norm) && ggml_nelements(l.attn_norm)==inpL->ne[0];
+                auto*qkv=merge_norm?lc_norm_join(ctx0,inpL,l.wq,l.wk,l.wv,l.attn_norm,hparams.f_norm_rms_eps):
+                    lc_join(ctx0,cur,l.wq,l.wk,l.wv);
                 Qcur=ggml_view_3d(ctx0,qkv,n_embd_head,n_head,n_tokens,size_t(n_embd_head)*4,qkv->nb[1],0);
                 Kcur=ggml_view_3d(ctx0,qkv,n_embd_head,n_head_kv,n_tokens,size_t(n_embd_head)*4,qkv->nb[1],size_t(l.wq->ne[1])*4);
                 Vcur=ggml_view_3d(ctx0,qkv,n_embd_head,n_head_kv,n_tokens,size_t(n_embd_head)*4,qkv->nb[1],size_t(l.wq->ne[1]+l.wk->ne[1])*4);

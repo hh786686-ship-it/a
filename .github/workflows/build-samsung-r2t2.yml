@@ -202,6 +202,10 @@ jobs:
           target_include_directories(llama_bridge PRIVATE /tmp/lc-ort-headers /tmp/lc-mnn/include)
           # A16 Cortex-A76/A55 support ARMv8.2 dot product; match the GGML build.
           target_compile_options(llama_bridge PRIVATE -march=armv8.2-a+dotprod)
+          # Only consume a profile explicitly collected with this Android source and NDK.
+          if(DEFINED LC_ANDROID_PROFDATA AND EXISTS "${LC_ANDROID_PROFDATA}")
+            target_compile_options(llama_bridge PRIVATE "-fprofile-instr-use=${LC_ANDROID_PROFDATA}")
+          endif()
           find_library(LC_MNN_LIBRARY MNN PATHS /tmp/lc-mnn/android /tmp/lc-mnn/android/lib NO_DEFAULT_PATH REQUIRED)
           target_link_libraries(llama_bridge PRIVATE llama dl log vulkan neuralnetworks ${LC_MNN_LIBRARY})
           target_link_options(llama_bridge PRIVATE "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/exports.map" "-Wl,-Bsymbolic" "-Wl,--exclude-libs,ALL")
