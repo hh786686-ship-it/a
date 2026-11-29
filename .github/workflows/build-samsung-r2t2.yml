@@ -19,6 +19,8 @@ on:
       - 'samsung-r2t2/native_llama/exports.map'
       - 'samsung-r2t2/native_llama/projection_backends.cpp'
       - 'samsung-r2t2/native_llama/packed_q3.h'
+      - 'samsung-r2t2/native_llama/q3_vulkan.h'
+      - 'samsung-r2t2/native_llama/q3_direct.comp'
       - 'samsung-r2t2/scripts/patch_llama_projection.py'
       - 'samsung-r2t2/scripts/generate_projection_kernels.py'
       - 'samsung-r2t2/native_onnx/**'
@@ -172,12 +174,15 @@ jobs:
           cmake -S /tmp/lc-mnn -B /tmp/lc-mnn/android -G Ninja -DCMAKE_TOOLCHAIN_FILE="$sdk/ndk/27.2.12479018/build/cmake/android.toolchain.cmake" -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-29 -DANDROID_STL=c++_static -DCMAKE_BUILD_TYPE=Release -DMNN_BUILD_SHARED_LIBS=ON -DMNN_SEP_BUILD=OFF -DMNN_BUILD_TOOLS=OFF -DMNN_BUILD_TEST=OFF -DMNN_BUILD_BENCHMARK=OFF -DMNN_OPENCL=OFF -DMNN_VULKAN=OFF -DMNN_OPENMP=OFF -DMNN_BUILD_CONVERTER=OFF
           cmake --build /tmp/lc-mnn/android --target MNN -j 2
           cp native_llama/projection_backends.cpp native_llama/packed_q3.h /tmp/lc-llama/
+          cp native_llama/q3_vulkan.h /tmp/lc-llama/
+          glslc --target-env=vulkan1.0 -O native_llama/q3_direct.comp -o /tmp/lc-llama/q3.spv
+          python3 -c 'import struct,pathlib; p=pathlib.Path("/tmp/lc-llama"); b=(p/"q3.spv").read_bytes(); (p/"q3_spv.h").write_text("#pragma once\n#include <cstdint>\nstatic const uint32_t lc_q3_spv[]={"+",".join(map(str,struct.unpack("<"+"I"*(len(b)//4),b)))+"};\n")'
           cp native_llama/mobile_bridge.cpp native_llama/exports.map /tmp/lc-llama/
           cat >> /tmp/lc-llama/CMakeLists.txt <<'CMAKE'
           add_library(llama_bridge SHARED mobile_bridge.cpp projection_backends.cpp lc_tvm_kernel.c)
           target_include_directories(llama_bridge PRIVATE /tmp/lc-ort-headers /tmp/lc-mnn/include)
           find_library(LC_MNN_LIBRARY MNN PATHS /tmp/lc-mnn/android /tmp/lc-mnn/android/lib NO_DEFAULT_PATH REQUIRED)
-          target_link_libraries(llama_bridge PRIVATE llama dl log ${LC_MNN_LIBRARY})
+          target_link_libraries(llama_bridge PRIVATE llama dl log vulkan ${LC_MNN_LIBRARY})
           target_link_options(llama_bridge PRIVATE "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/exports.map" "-Wl,-Bsymbolic" "-Wl,--exclude-libs,ALL")
           set_target_properties(llama_bridge PROPERTIES CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
           CMAKE
