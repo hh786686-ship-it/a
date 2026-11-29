@@ -124,6 +124,7 @@ void recognitionWorker(SendPort parent) async {
         final layers = message['layers'] as int? ?? 0;
         nativeEnabled = layers == 0 && (message['onnxPath'] as String? ?? '').isEmpty;
         setNativeEnv('LIVECHINESE_ACOUSTIC_CACHE', nativeEnabled ? '1' : '0');
+        setNativeEnv('LIVECHINESE_PARALLEL_PREFILL', nativeEnabled ? '1' : '0');
         if (layers > 0) setGpuBackend('vulkan');
         // Native cache environment is configured before the session opens.
         // Windowed encoder passed the Q3 Mandarin accuracy benchmark.
