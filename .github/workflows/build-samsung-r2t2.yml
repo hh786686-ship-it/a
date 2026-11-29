@@ -5,8 +5,18 @@ on:
     branches:
       - build-r2t2-samsung-a16-20261124
     paths:
-      - 'samsung-r2t2/**'
+      - 'samsung-r2t2/lib/**'
+      - 'samsung-r2t2/pubspec.yaml'
+      - 'samsung-r2t2/android_overrides/**'
+      - 'samsung-r2t2/scripts/prepare_android_libs.py'
+      - 'samsung-r2t2/scripts/tune_qwen3.py'
+      - 'samsung-r2t2/scripts/patch_audiocpp_q3.py'
+      - 'samsung-r2t2/native_onnx/**'
+      - 'samsung-r2t2/test/**'
       - '.github/workflows/build-samsung-r2t2.yml'
+concurrency:
+  group: samsung-r2t2-apk-${{ github.ref }}
+  cancel-in-progress: true
 permissions:
   contents: write
 jobs:

@@ -94,3 +94,14 @@ edit(p, '"f32", "f16", "bf16", "q8_0", "q2_k", "q4_k", "q6_k"}',
 edit(p, "f32/f16/bf16/q8_0/q2_k/q4_k/q6_k weights",
         "f32/f16/bf16/q8_0/q2_k/q3_k/q4_k/q6_k weights")
 print("Patched audio.cpp Q3 compatibility; inference still requires validation.")
+
+# Android's vendored protobuf-lite uses __android_log_write. Link log after
+# the static dependency archives, and keep the C ABI SONAME Android-compatible.
+p = root / "CMakeLists.txt"
+with p.open("a") as f:
+    f.write("""
+if(ANDROID AND TARGET audiocpp)
+    target_link_libraries(audiocpp PRIVATE log)
+    set_target_properties(audiocpp PROPERTIES NO_SONAME OFF VERSION "" SOVERSION "")
+endif()
+""")

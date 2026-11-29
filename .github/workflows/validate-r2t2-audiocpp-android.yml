@@ -5,6 +5,7 @@ on:
     branches: [build-r2t2-samsung-a16-20261124]
     paths:
       - '.github/workflows/validate-r2t2-audiocpp-android.yml'
+      - 'samsung-r2t2/scripts/patch_audiocpp_q3.py'
 permissions:
   contents: read
 jobs:
@@ -61,6 +62,7 @@ jobs:
           cp -L /tmp/audiocpp/android/bin/libaudiocpp.so /tmp/alternative-arm64/libaudiocpp.so
           readelf -h /tmp/alternative-arm64/libaudiocpp.so | grep AArch64
           readelf -d /tmp/alternative-arm64/libaudiocpp.so
+          readelf -d /tmp/alternative-arm64/libaudiocpp.so | grep -F '[libaudiocpp.so]'
           readelf --dyn-syms --wide /tmp/alternative-arm64/libaudiocpp.so | grep -E 'audiocpp_(model_load|stream_start|stream_push|stream_next_event|stream_finish)$'
       - uses: actions/upload-artifact@v4
         with:
