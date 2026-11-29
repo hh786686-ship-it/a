@@ -196,6 +196,9 @@ jobs:
           git -C /tmp/lc-mnn checkout 73d5297bc3cfa9ad274488aec25e6cb1acc7d474
           cmake -S /tmp/lc-mnn -B /tmp/lc-mnn/android -G Ninja -DCMAKE_TOOLCHAIN_FILE="$sdk/ndk/27.2.12479018/build/cmake/android.toolchain.cmake" -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-29 -DANDROID_STL=c++_static -DCMAKE_BUILD_TYPE=Release -DMNN_BUILD_SHARED_LIBS=ON -DMNN_SEP_BUILD=OFF -DMNN_BUILD_TOOLS=OFF -DMNN_BUILD_TEST=OFF -DMNN_BUILD_BENCHMARK=OFF -DMNN_OPENCL=OFF -DMNN_VULKAN=OFF -DMNN_OPENMP=OFF -DMNN_BUILD_CONVERTER=OFF
           cmake --build /tmp/lc-mnn/android --target MNN -j 2
+          mnn_lib="$(find /tmp/lc-mnn/android -type f -name libMNN.so -print -quit)"
+          test -s "$mnn_lib"
+          readelf -h "$mnn_lib" | grep AArch64
           cp native_llama/projection_backends.cpp native_llama/packed_q3.h /tmp/lc-llama/
           cp native_llama/q3_vulkan.h native_llama/nnapi_projection.h /tmp/lc-llama/
           python3 scripts/compile_q3_vulkan.py native_llama/q3_direct.comp /tmp/lc-llama/q3_spv.h
@@ -209,7 +212,9 @@ jobs:
           if(DEFINED LC_ANDROID_PROFDATA AND EXISTS "${LC_ANDROID_PROFDATA}")
             target_compile_options(llama_bridge PRIVATE "-fprofile-instr-use=${LC_ANDROID_PROFDATA}")
           endif()
-          find_library(LC_MNN_LIBRARY MNN PATHS /tmp/lc-mnn/android /tmp/lc-mnn/android/lib NO_DEFAULT_PATH REQUIRED)
+          if(NOT EXISTS "${LC_MNN_LIBRARY}")
+            message(FATAL_ERROR "Compiled ARM64 MNN library missing: ${LC_MNN_LIBRARY}")
+          endif()
           target_link_libraries(llama_bridge PRIVATE llama dl log vulkan neuralnetworks ${LC_MNN_LIBRARY})
           target_link_options(llama_bridge PRIVATE "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/exports.map" "-Wl,-Bsymbolic" "-Wl,--exclude-libs,ALL")
           set_target_properties(llama_bridge PROPERTIES CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
@@ -224,6 +229,7 @@ jobs:
             -DCMAKE_TOOLCHAIN_FILE="$sdk/ndk/27.2.12479018/build/cmake/android.toolchain.cmake" \
             -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-29 -DANDROID_STL=c++_static \
             -DCMAKE_BUILD_TYPE=Release -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DBUILD_SHARED_LIBS=OFF \
+            -DLC_MNN_LIBRARY:FILEPATH="$mnn_lib" \
             -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TOOLS=OFF -DLLAMA_BUILD_SERVER=OFF \
             -DGGML_BACKEND_DL=OFF -DGGML_CPU_ALL_VARIANTS=OFF -DGGML_NATIVE=OFF -DGGML_OPENMP=OFF -DGGML_CPU_REPACK=OFF -DGGML_LLAMAFILE=OFF -DGGML_LTO=ON \
             -DGGML_CPU_ARM_ARCH=armv8.2-a+dotprod -DGGML_CUDA=OFF -DGGML_VULKAN=ON \
@@ -235,7 +241,7 @@ jobs:
           bridge="$(find /tmp/lc-llama/android -type f -name libllama_bridge.so | head -1)"
           test -n "$bridge"
           cp "$bridge" "$dest/"
-          find /tmp/lc-mnn/android -type f -name libMNN.so -exec cp {} "$dest/" \;
+          cp "$mnn_lib" "$dest/libMNN.so"
           test -s "$dest/libMNN.so"
           cp /tmp/lc-mnn/LICENSE android/app/src/main/assets/licenses/MNN-LICENSE
           rm -rf /tmp/lc-mnn /tmp/lc-kernel-venv
