@@ -1,4 +1,5 @@
 #include "ggml.h"
+#include "packed_q3.h"
 #include "onnxruntime_c_api.h"
 #include "lc_gemm_model.h"
 #include <MNN/expr/ExprCreator.hpp>
@@ -15,7 +16,7 @@
 extern "C" int lc_tvm_mm(const float*,const float*,float*,int,int,int);
 namespace {
 int selected=0,threads=4;
-std::atomic<unsigned long> calls{0};
+std::atomic<unsigned long> calls{0},packed_calls{0},runtime_calls{0};
 std::string failure;
 struct OrtProjection {
     void *lib=nullptr;
@@ -84,9 +85,21 @@ void multiply(const float*a,const float*b,float*c,int m,int n,int k){
 extern "C" int lc_projection_active(){return selected!=0;}
 extern "C" const char* lc_projection_error(){return failure.c_str();}
 extern "C" unsigned long lc_projection_calls(){return calls.load();}
+extern "C" unsigned long lc_projection_packed_calls(){return packed_calls.load();}
+extern "C" unsigned long lc_projection_runtime_calls(){return runtime_calls.load();}
+extern "C" void lc_projection_packed_run(const ggml_tensor*w,const ggml_tensor*x,ggml_tensor*y,int ith,int nth){
+    const int k=int(w->ne[0]),n=int(w->ne[1]),m=int(x->ne[1]);
+    const auto*src=static_cast<const float*>(x->data);auto*dst=static_cast<float*>(y->data);
+    const int begin=int(int64_t(n)*ith/nth),end=int(int64_t(n)*(ith+1)/nth);
+    for(int j=begin;j<end;j++){
+        const auto*row=static_cast<const uint8_t*>(w->data)+size_t(j)*w->nb[1];
+        for(int i=0;i<m;i++)dst[size_t(i)*n+j]=lc_q3::dot(row,src+size_t(i)*k,k);
+    }
+    if(ith==0){++packed_calls;++calls;}
+}
 extern "C" void lc_projection_close(){selected=0;ort.reset();failure.clear();}
 extern "C" int lc_projection_open(int mode,int nthreads){
-    lc_projection_close();calls=0;threads=std::max(1,nthreads);selected=mode;
+    lc_projection_close();calls=0;packed_calls=0;runtime_calls=0;threads=std::max(1,nthreads);selected=mode;
     try{
         if(mode<1||mode>3)throw std::runtime_error("Invalid backend");
         if(mode==1){ort=std::make_unique<OrtProjection>();ort->init();}
@@ -118,7 +131,7 @@ extern "C" int lc_projection_run(const ggml_tensor*w,const ggml_tensor*x,ggml_te
             multiply(src,weights.data(),output.data(),m,rows,k);
             for(int r=0;r<m;r++)std::memcpy(dst+size_t(r)*n+j,output.data()+size_t(r)*rows,size_t(rows)*4);
         }
-        ++calls;return 0;
+        ++calls;++runtime_calls;return 0;
     }catch(const std::exception& e){
         failure=e.what();
         std::memset(y->data,0,ggml_nbytes(y));

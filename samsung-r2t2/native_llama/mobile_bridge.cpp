@@ -20,6 +20,8 @@ extern "C" int lc_projection_open(int,int);
 extern "C" void lc_projection_close();
 extern "C" const char* lc_projection_error();
 extern "C" unsigned long lc_projection_calls();
+extern "C" unsigned long lc_projection_packed_calls();
+extern "C" unsigned long lc_projection_runtime_calls();
 using OpenAudio=void*(*)(const char*,int);
 using EncodeAudio=float*(*)(void*,const float*,int,int*,int*);
 using FreeAudio=void(*)(void*);
@@ -307,6 +309,8 @@ LC_EXPORT const char* lc_llama_finish(void*p){
 }
 LC_EXPORT void lc_llama_close(void*p){delete static_cast<Engine*>(p);}
 LC_EXPORT unsigned long lc_llama_projection_calls(){return lc_projection_calls();}
+LC_EXPORT unsigned long lc_llama_packed_calls(){return lc_projection_packed_calls();}
+LC_EXPORT unsigned long lc_llama_runtime_calls(){return lc_projection_runtime_calls();}
 
 LC_EXPORT double lc_llama_timing(void*p,int stage){auto&e=*static_cast<Engine*>(p);return stage==0?e.encoder_ms.load():stage==1?e.prefill_ms.load():stage==2?e.generate_ms.load():double(e.overlaps.load());}
 LC_EXPORT void lc_llama_cancel(void*p){static_cast<Engine*>(p)->stop_pipeline(false);}

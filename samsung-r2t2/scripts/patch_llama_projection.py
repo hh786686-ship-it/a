@@ -10,6 +10,7 @@ marker="void ggml_compute_forward_mul_mat("
 assert s.count(marker)==1
 s=s.replace(marker,'''extern int lc_projection_active(void);
 extern int lc_projection_run(const struct ggml_tensor *,const struct ggml_tensor *,struct ggml_tensor *);
+extern void lc_projection_packed_run(const struct ggml_tensor *,const struct ggml_tensor *,struct ggml_tensor *,int,int);
 '''+marker)
 start=s.index(marker)
 anchor="    const int32_t hint = ggml_get_op_params_i32(dst, 1);"
@@ -24,7 +25,9 @@ s=s[:at]+'''    // All worker threads take the same branch. The selected backend
         src1->ne[2] == 1 && src1->ne[3] == 1 &&
         src0->ne[0] >= 256 && src0->ne[1] >= 64 &&
         ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst)) {
-        if (params->ith == 0) lc_projection_run(src0,src1,dst);
+        if (src0->type == GGML_TYPE_Q3_K && src0->ne[0] % 256 == 0) {
+            lc_projection_packed_run(src0,src1,dst,params->ith,params->nth);
+        } else if (params->ith == 0) lc_projection_run(src0,src1,dst);
         ggml_barrier(params->threadpool);
         return;
     }

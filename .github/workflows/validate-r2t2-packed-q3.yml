@@ -1,0 +1,24 @@
+name: Validate direct packed Q3 native kernel
+on:
+  workflow_dispatch:
+  push:
+    branches: [build-r2t2-samsung-a16-20261124]
+    paths:
+      - 'samsung-r2t2/native_llama/packed_q3.h'
+      - 'samsung-r2t2/scripts/test_packed_q3_native.py'
+      - '.github/workflows/validate-r2t2-packed-q3.yml'
+permissions:
+  contents: read
+jobs:
+  packed:
+    strategy:
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install numpy gguf
+      - run: python3 samsung-r2t2/scripts/test_packed_q3_native.py
