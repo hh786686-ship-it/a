@@ -13,6 +13,7 @@ on:
       - 'samsung-r2t2/scripts/patch_audiocpp_q3.py'
       - 'samsung-r2t2/scripts/patch_llama_direct_q3.py'
       - 'samsung-r2t2/scripts/export_crisp_audio.py'
+      - 'samsung-r2t2/scripts/patch_incremental_mel.py'
       - 'samsung-r2t2/native_llama/mobile_bridge.cpp'
       - 'samsung-r2t2/native_llama/exports.map'
       - 'samsung-r2t2/native_llama/projection_backends.cpp'
@@ -84,6 +85,7 @@ jobs:
           cp native_onnx/livechinese_ort.h /tmp/crispasr-vulkan/src/
           python3 scripts/tune_qwen3.py /tmp/crispasr-vulkan
           python3 scripts/export_crisp_audio.py /tmp/crispasr-vulkan
+          python3 scripts/patch_incremental_mel.py /tmp/crispasr-vulkan
           spirv_config="$(dpkg -L spirv-headers | grep -iE '/spirv-headers(config|-config)[.]cmake' | head -1)"
           test -f "$spirv_config"
           # Use recent Khronos headers, isolated from host libc headers.

@@ -1,0 +1,30 @@
+name: Validate custom Q3 Vulkan shader and incremental mel patch
+on:
+  workflow_dispatch:
+  push:
+    branches: [build-r2t2-samsung-a16-20261124]
+    paths:
+      - 'samsung-r2t2/native_llama/q3_direct.comp'
+      - 'samsung-r2t2/scripts/patch_incremental_mel.py'
+      - '.github/workflows/validate-r2t2-kernel-experiments.yml'
+permissions:
+  contents: read
+jobs:
+  shader:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y glslc spirv-tools
+      - run: |
+          glslc --target-env=vulkan1.1 -O samsung-r2t2/native_llama/q3_direct.comp -o /tmp/q3.spv
+          spirv-val --target-env vulkan1.1 /tmp/q3.spv
+          echo "SPIR-V validation only; no GPU timing or numerical execution"
+  mel:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          git clone --depth 1 --branch v0.8.55 --recurse-submodules --shallow-submodules https://github.com/CrispStrobe/CrispASR.git /tmp/crisp
+          python3 samsung-r2t2/scripts/patch_incremental_mel.py /tmp/crisp
+          cmake -S /tmp/crisp -B /tmp/crisp/build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCRISPASR_BUILD_TESTS=OFF -DCRISPASR_BUILD_EXAMPLES=OFF -DCRISPASR_BUILD_SERVER=OFF -DGGML_VULKAN=OFF
+          cmake --build /tmp/crisp/build --target crisp_audio -j 2
