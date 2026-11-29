@@ -69,6 +69,7 @@ struct OrtProjection {
 };
 std::unique_ptr<OrtProjection> ort;
 std::unique_ptr<lc_vk::Runtime> gpu;
+std::atomic<bool> gpu_succeeded{false};
 using Repacked=std::vector<lc_q3::RepackedBlock>;
 std::mutex repack_mutex;
 std::unordered_map<const void*,std::shared_ptr<const Repacked>> repacked;
@@ -110,10 +111,12 @@ extern "C" unsigned long lc_projection_calls(){return calls.load();}
 extern "C" unsigned long lc_projection_packed_calls(){return packed_calls.load();}
 extern "C" unsigned long lc_projection_runtime_calls(){return runtime_calls.load();}
 extern "C" int lc_projection_gpu_active(){return selected==5;}
+extern "C" int lc_projection_gpu_succeeded(){return gpu_succeeded.load()?1:0;}
 extern "C" int lc_projection_gpu_run(const ggml_tensor*w,const ggml_tensor*x,ggml_tensor*y){
-    if(!gpu||x->ne[1]!=1)return 0;
+    gpu_succeeded.store(false);
+    if(!gpu||x->ne[1]<1||x->ne[1]>16)return 0;
     try{
-        if(gpu->run(w->data,static_cast<const float*>(x->data),static_cast<float*>(y->data),uint32_t(w->ne[1]),uint32_t(w->ne[0]),uint32_t(w->nb[1]))){++calls;++packed_calls;++runtime_calls;return 1;}
+        if(gpu->run(w->data,static_cast<const float*>(x->data),static_cast<float*>(y->data),uint32_t(w->ne[1]),uint32_t(w->ne[0]),uint32_t(w->nb[1]),uint32_t(x->ne[1]))){gpu_succeeded.store(true);++calls;++packed_calls;++runtime_calls;return 1;}
     }catch(const std::exception&){gpu.reset();}
     return 0;
 }
