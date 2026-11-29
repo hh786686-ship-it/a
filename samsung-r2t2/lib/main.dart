@@ -108,11 +108,12 @@ void recognitionWorker(SendPort parent) async {
   String streamText = '';
   String committedText = '';
   bool nativeEnabled = true;
+  double streamGain = 1.0;
   double noiseFloor = 0.0000001;
 
   void closeStream() {
     nativeStream?.close(); nativeStream = null;
-    streamSamples = 0; streamText = ''; committedText = '';
+    streamSamples = 0; streamText = ''; committedText = ''; streamGain = 1.0;
     activeRun = -1;
   }
 
@@ -124,7 +125,7 @@ void recognitionWorker(SendPort parent) async {
         final layers = message['layers'] as int? ?? 0;
         nativeEnabled = layers == 0 && (message['onnxPath'] as String? ?? '').isEmpty;
         setNativeEnv('LIVECHINESE_ACOUSTIC_CACHE', nativeEnabled ? '1' : '0');
-        setNativeEnv('LIVECHINESE_PARALLEL_PREFILL', nativeEnabled ? '1' : '0');
+        setNativeEnv('LIVECHINESE_PARALLEL_PREFILL', '0');
         if (layers > 0) setGpuBackend('vulkan');
         // Native cache environment is configured before the session opens.
         // Windowed encoder passed the Q3 Mandarin accuracy benchmark.
@@ -190,11 +191,17 @@ void recognitionWorker(SendPort parent) async {
         final speech = mean >= math.max(0.000004, noiseFloor * 4) || (peak >= 0.025 && mean >= 0.000001);
         if (!speech) noiseFloor = noiseFloor * 0.9 + mean * 0.1;
         if (nativeStream != null) {
-          // Retain continuous PCM; do not renormalize individual chunks.
+          // Ignore leading silence, but retain pauses inside an utterance.
+          if (streamSamples == 0 && !speech) {
+            parent.send({'type':'processed','run':run,'bytes':data.length,'ms':watch.elapsedMilliseconds,'speech':false});
+            continue;
+          }
+          if (streamSamples == 0) streamGain = math.min(8.0, math.min(0.06 / math.sqrt(math.max(mean, 1e-10)), 0.95 / math.max(peak, 0.000001)));
+          if (streamGain > 1.0) for (var i=0;i<n;i++) { pcm[i] = (pcm[i]*streamGain).clamp(-1.0,1.0).toDouble(); }
           final update = nativeStream!.feed(pcm);
           streamSamples += n;
           if (update != null) streamText = update.text;
-          if (streamSamples >= 192000 || (!speech && streamSamples >= 32000)) {
+          if (streamSamples >= 128000 || (!speech && streamSamples >= 16000)) {
             final end = nativeStream!.flush();
             if (end != null) streamText = end.text;
             committedText += streamText;
@@ -203,6 +210,10 @@ void recognitionWorker(SendPort parent) async {
             streamSamples = 0; streamText = '';
           }
           parent.send({'type':'cumulativeCaption','run':run,'text':committedText + streamText});
+          try {
+            final timing = ffi.DynamicLibrary.open('libcrispasr.so').lookupFunction<ffi.Double Function(ffi.Int32), double Function(int)>('livechinese_stream_timing_ms');
+            parent.send({'type':'timing','run':run,'text':'Encoder ${timing(0).round()}ms · prefill ${timing(1).round()}ms · generation ${timing(2).round()}ms'});
+          } catch (_) {}
         } else if (speech) {
           // Normalize quiet speech without amplifying rejected silence.
           final gain = math.min(8.0, math.min(0.06 / math.sqrt(mean), 0.95 / math.max(peak, 0.000001)));
@@ -381,8 +392,8 @@ class _LiveCaptionsState extends State<LiveCaptions> {
   void _pumpAudio() {
     if (!_listening || _inFlight || _pendingAudio.length < 25600) return;
     final queued = _pendingAudio.takeBytes();
-    // Fixed two-second context reduces clipped words and repeated prompt overhead.
-    final count = math.min(queued.length ~/ 2 * 2, 25600);
+    // Coalesce backlog into a single contiguous decode rather than replaying stale 800ms jobs.
+    final count = math.min(queued.length ~/ 2 * 2, 64000);
     _inFlight = true;
     _decodeStart = DateTime.now();
     _decodePhase = 'Queued for worker';
@@ -810,12 +821,12 @@ class _LiveCaptionsState extends State<LiveCaptions> {
           setState(() => _micLevel = math.sqrt(sum / (bytes.length ~/ 2)));
         }
         _pendingAudio.add(bytes);
-        if (_pendingAudio.length > 32000 * 8) {
+        if (_pendingAudio.length > 32000 * 3) {
           final queued = _pendingAudio.takeBytes();
-          final excess = queued.length - 32000 * 8;
+          final excess = queued.length - 32000 * 3;
           _skippedBytes += excess;
           _pendingAudio.add(Uint8List.sublistView(queued, excess));
-          if (mounted) setState(() => _status = 'Recognition cannot keep up; 30-second queue exceeded, older audio skipped.');
+          if (mounted) setState(() => _status = 'Recognition cannot keep up; 3-second queue exceeded, older audio skipped.');
         }
         _pumpAudio();
       }, onError: (Object e) { if (mounted) setState(() => _status = 'Microphone stream error: $e'); });
