@@ -463,10 +463,11 @@ LC_EXPORT void* lc_llama_open(const char* path,int threads,int gpu_layers){
         const bool fixed_gpu=gpu_layers==1020;
         const bool native_ops=gpu_layers==1021;
         const bool verified_stream=gpu_layers==1022;
+        const bool nnapi_stream=gpu_layers==1023;
         e->verified_prefix=verified_stream;
         const bool fixed_graph=fixed_cpu||fixed_gpu;
         const bool full_resident=full_gpu||fixed_gpu;
-        e->speculative=speculative_stream||resident_stream||projection_auto||full_resident||fixed_cpu||native_ops||verified_stream;
+        e->speculative=speculative_stream||resident_stream||projection_auto||full_resident||fixed_cpu||native_ops||verified_stream||nnapi_stream;
         const bool combined=gpu_layers==1007;
         const bool fused_repacked=gpu_layers==1012;
         const bool vulkan_stream=gpu_layers==1013;
@@ -477,10 +478,10 @@ LC_EXPORT void* lc_llama_open(const char* path,int threads,int gpu_layers){
         const bool vulkan_q3=gpu_layers==1009||vulkan_stream;
         const bool fused_stream=gpu_layers==1010;
         const bool repacked_stream=gpu_layers==1011||fused_repacked;
-        e->adaptive=auto_layers||fused_repacked||vulkan_stream||sdot_stream||speculative_stream||projection_auto||full_resident||fixed_cpu||native_ops||verified_stream;
+        e->adaptive=auto_layers||fused_repacked||vulkan_stream||sdot_stream||speculative_stream||projection_auto||full_resident||fixed_cpu||native_ops||verified_stream||nnapi_stream;
         const bool sampler_mode=gpu_layers==1004||combined||fused_repacked||vulkan_stream;
         const bool fusion=gpu_layers==1005||fused_stream||fused_repacked;
-        const bool mel=gpu_layers==1006||combined||fused_stream||repacked_stream||vulkan_stream||sdot_stream||speculative_stream||resident_stream||projection_auto||full_resident||fixed_cpu||native_ops||verified_stream;
+        const bool mel=gpu_layers==1006||combined||fused_stream||repacked_stream||vulkan_stream||sdot_stream||speculative_stream||resident_stream||projection_auto||full_resident||fixed_cpu||native_ops||verified_stream||nnapi_stream;
         setenv("LIVECHINESE_Q3_FUSED",fusion?"1":"0",1);
         setenv("LIVECHINESE_INCREMENTAL_MEL",mel?"1":"0",1);
         setenv("LIVECHINESE_SIMD_MEL",mel?"1":"0",1);
@@ -493,9 +494,10 @@ LC_EXPORT void* lc_llama_open(const char* path,int threads,int gpu_layers){
         if(vulkan_q3)gpu_layers=-5;
         if(repacked_stream)gpu_layers=-6;
         if(projection_auto)gpu_layers=-7;
+        if(nnapi_stream)gpu_layers=-8;
         if(auto_layers||(!fused_repacked&&!vulkan_stream&&sampler_mode))gpu_layers=0;
         if(full_resident)gpu_layers=999;
-        e->pipeline=gpu_layers==1001||combined||fused_stream||repacked_stream||vulkan_stream||sdot_stream||speculative_stream||resident_stream||projection_auto||full_resident||fixed_cpu||native_ops||verified_stream;
+        e->pipeline=gpu_layers==1001||combined||fused_stream||repacked_stream||vulkan_stream||sdot_stream||speculative_stream||resident_stream||projection_auto||full_resident||fixed_cpu||native_ops||verified_stream||nnapi_stream;
         e->parallel_head=(gpu_layers==1000||e->pipeline) && threads>=4;
         if(gpu_layers==1000||gpu_layers==1001)gpu_layers=0;
         e->total_threads=std::max(1,threads);

@@ -2,6 +2,7 @@
 #include "ggml-backend.h"
 #include "packed_q3.h"
 #include "q3_vulkan.h"
+#include "nnapi_projection.h"
 #include "onnxruntime_c_api.h"
 #include "lc_gemm_model.h"
 #include <MNN/expr/ExprCreator.hpp>
@@ -73,6 +74,8 @@ struct OrtProjection {
 };
 std::unique_ptr<OrtProjection> ort;
 std::unique_ptr<lc_vk::Runtime> gpu;
+std::unique_ptr<lc_nn::Runtime> nnapi;
+std::vector<float> nn_weights,nn_output;
 unsigned gpu_single_wg=64,gpu_batch_wg=64;
 struct Placement {int trials=0;bool valid=true,use_gpu=false;double cpu_ms=0,gpu_ms=0;};
 std::unordered_map<const void*,std::array<Placement,17>> placement;
@@ -118,16 +121,31 @@ void multiply(const float*a,const float*b,float*c,int m,int n,int k){
 }
 }
 extern "C" int lc_projection_active(){return selected!=0;}
-extern "C" int lc_projection_q3_only(){return selected>=4&&selected<=7;}
+extern "C" int lc_projection_q3_only(){return selected>=4&&selected<=8;}
 extern "C" const char* lc_projection_error(){return failure.c_str();}
 extern "C" unsigned long lc_projection_calls(){return calls.load();}
 extern "C" unsigned long lc_projection_packed_calls(){return packed_calls.load();}
 extern "C" unsigned long lc_projection_runtime_calls(){return runtime_calls.load();}
-extern "C" int lc_projection_gpu_active(){return selected==5||selected==7;}
-extern "C" int lc_projection_adaptive(){return selected==7;}
+extern "C" int lc_projection_gpu_active(){return selected==5||selected==7||selected==8;}
+extern "C" int lc_projection_adaptive(){return selected==7||selected==8;}
+static bool nnapi_project(const ggml_tensor*w,const ggml_tensor*x,float*dst){
+    if(!nnapi||w->type!=GGML_TYPE_Q3_K)return false;
+    const int k=int(w->ne[0]),n=int(w->ne[1]),m=int(x->ne[1]);
+    // Bound dequantized weights to 4 MiB. Do not create another checkpoint.
+    const int tile=std::max(1,std::min(512,int((4*1024*1024)/std::max(4,k*4))));
+    nn_weights.resize(size_t(tile)*k);nn_output.resize(size_t(tile)*m);
+    const auto traits=ggml_get_type_traits(w->type);
+    for(int j=0;j<n;j+=tile){
+        const int rows=std::min(tile,n-j);
+        for(int i=0;i<rows;i++)traits->to_float(static_cast<const char*>(w->data)+size_t(j+i)*w->nb[1],nn_weights.data()+size_t(i)*k,k);
+        nnapi->run(static_cast<const float*>(x->data),nn_weights.data(),nn_output.data(),m,rows,k);
+        for(int t=0;t<m;t++)std::memcpy(dst+size_t(t)*n+j,nn_output.data()+size_t(t)*rows,size_t(rows)*4);
+    }
+    return true;
+}
 extern "C" void lc_projection_plan_begin(const ggml_tensor*w,const ggml_tensor*x){
     placement_choice.store(0);
-    if(!gpu||x->ne[1]<1||x->ne[1]>16)return;
+    if((!gpu&&!nnapi)||x->ne[1]<1||x->ne[1]>16)return;
     try{
         auto&p=placement[w->data][x->ne[1]];
         if(!p.valid)return;
@@ -137,16 +155,16 @@ extern "C" void lc_projection_plan_begin(const ggml_tensor*w,const ggml_tensor*x
 }
 extern "C" int lc_projection_plan_choice(){return placement_choice.load();}
 extern "C" void lc_projection_plan_end(const ggml_tensor*w,const ggml_tensor*x,const ggml_tensor*y){
-    if(placement_choice.load()!=2||!gpu)return;
+    if(placement_choice.load()!=2||(!gpu&&!nnapi))return;
     try{
         auto&p=placement.at(w->data)[x->ne[1]];
         const auto ms=[](auto t){return std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-t).count();};
         p.cpu_ms+=ms(placement_start);
         const size_t n=size_t(y->ne[0])*y->ne[1];
         placement_scratch.resize(n);
-        gpu->select_workgroup(x->ne[1]==1?gpu_single_wg:gpu_batch_wg);
+        if(gpu)gpu->select_workgroup(x->ne[1]==1?gpu_single_wg:gpu_batch_wg);
         auto start=std::chrono::steady_clock::now();
-        const bool ok=gpu->run(w->data,static_cast<const float*>(x->data),placement_scratch.data(),uint32_t(w->ne[1]),uint32_t(w->ne[0]),uint32_t(w->nb[1]),uint32_t(x->ne[1]));
+        const bool ok=nnapi?nnapi_project(w,x,placement_scratch.data()):gpu->run(w->data,static_cast<const float*>(x->data),placement_scratch.data(),uint32_t(w->ne[1]),uint32_t(w->ne[0]),uint32_t(w->nb[1]),uint32_t(x->ne[1]));
         p.gpu_ms+=ms(start);++p.trials;
         const auto*ref=static_cast<const float*>(y->data);
         p.valid=ok;
@@ -155,7 +173,7 @@ extern "C" void lc_projection_plan_end(const ggml_tensor*w,const ggml_tensor*x,c
             if(!std::isfinite(v)||!std::isfinite(ref[j])||std::fabs(v-ref[j])>0.003f+0.00003f*std::fabs(ref[j]))p.valid=false;
         }
         p.use_gpu=p.valid&&p.trials>=2&&p.gpu_ms<0.9*p.cpu_ms;
-    }catch(const std::exception&){gpu.reset();}
+    }catch(const std::exception&){gpu.reset();nnapi.reset();}
 }
 extern "C" int lc_projection_gpu_succeeded(){return gpu_succeeded.load()?1:0;}
 // Only import memory from a host GGML buffer, and never extend beyond the
@@ -170,11 +188,11 @@ static size_t lc_host_span(const ggml_tensor*t){
 }
 extern "C" int lc_projection_gpu_run(const ggml_tensor*w,const ggml_tensor*x,ggml_tensor*y){
     gpu_succeeded.store(false);
-    if(!gpu||x->ne[1]<1||x->ne[1]>16)return 0;
-    gpu->select_workgroup(x->ne[1]==1?gpu_single_wg:gpu_batch_wg);
+    if((!gpu&&!nnapi)||x->ne[1]<1||x->ne[1]>16)return 0;
+    if(gpu)gpu->select_workgroup(x->ne[1]==1?gpu_single_wg:gpu_batch_wg);
     try{
-        if(gpu->run(w->data,static_cast<const float*>(x->data),static_cast<float*>(y->data),uint32_t(w->ne[1]),uint32_t(w->ne[0]),uint32_t(w->nb[1]),uint32_t(x->ne[1]),lc_host_span(x),lc_host_span(y),true)){gpu_succeeded.store(true);++calls;++packed_calls;++runtime_calls;return 1;}
-    }catch(const std::exception&){gpu.reset();}
+        if(nnapi?nnapi_project(w,x,static_cast<float*>(y->data)):gpu->run(w->data,static_cast<const float*>(x->data),static_cast<float*>(y->data),uint32_t(w->ne[1]),uint32_t(w->ne[0]),uint32_t(w->nb[1]),uint32_t(x->ne[1]),lc_host_span(x),lc_host_span(y),true)){gpu_succeeded.store(true);++calls;++packed_calls;++runtime_calls;return 1;}
+    }catch(const std::exception&){gpu.reset();nnapi.reset();}
     return 0;
 }
 extern "C" void lc_projection_set_overlap(int enabled){
@@ -221,11 +239,21 @@ extern "C" void lc_projection_packed_run(const ggml_tensor*w,const ggml_tensor*x
     }
     if(ith==0){++packed_calls;++calls;}
 }
-extern "C" void lc_projection_close(){selected=0;gpu.reset();ort.reset();repacked.clear();repacked_bytes=0;placement.clear();placement_scratch.clear();shared_activation.clear();shared_quant.clear();shared_quant_valid=false;failure.clear();}
+extern "C" void lc_projection_close(){selected=0;gpu.reset();nnapi.reset();nn_weights.clear();nn_output.clear();ort.reset();repacked.clear();repacked_bytes=0;placement.clear();placement_scratch.clear();shared_activation.clear();shared_quant.clear();shared_quant_valid=false;failure.clear();}
 extern "C" int lc_projection_open(int mode,int nthreads){
     lc_projection_close();calls=0;packed_calls=0;runtime_calls=0;threads=std::max(1,nthreads);selected=mode;
     try{
-        if(mode<1||mode>7)throw std::runtime_error("Invalid backend");
+        if(mode<1||mode>8)throw std::runtime_error("Invalid backend");
+        if(mode==8){
+            nnapi=std::make_unique<lc_nn::Runtime>();nnapi->init();
+            constexpr int k=256,n=64;
+            std::vector<float> x(k),weights(n*k),y(n);
+            for(int i=0;i<k;i++)x[i]=float(i%17-8)/8;
+            for(int i=0;i<n*k;i++)weights[i]=float(i%13-6)/16;
+            nnapi->run(x.data(),weights.data(),y.data(),1,n,k);
+            for(int r=0;r<n;r++){float ref=0;for(int i=0;i<k;i++)ref+=x[i]*weights[r*k+i];if(!std::isfinite(y[r])||std::fabs(y[r]-ref)>0.001f)throw std::runtime_error("NNAPI device numerical self-test mismatch");}
+            return 0;
+        }
         if(mode==5||mode==7){
             gpu=std::make_unique<lc_vk::Runtime>();gpu->init();
             // Exercise actual shader against the scalar/NEON reference before accepting the backend.
@@ -271,7 +299,7 @@ extern "C" int lc_projection_open(int mode,int nthreads){
         multiply(a,b,c,2,2,3);
         if(c[0]!=4||c[1]!=2||c[2]!=10||c[3]!=5)throw std::runtime_error("Projection self-test mismatch");
         return 0;
-    }catch(const std::exception& e){failure=e.what();selected=0;gpu.reset();ort.reset();return -1;}
+    }catch(const std::exception& e){failure=e.what();selected=0;gpu.reset();nnapi.reset();ort.reset();return -1;}
 }
 extern "C" int lc_projection_run(const ggml_tensor*w,const ggml_tensor*x,ggml_tensor*y){
     try{

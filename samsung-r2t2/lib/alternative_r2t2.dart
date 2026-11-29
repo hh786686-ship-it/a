@@ -132,7 +132,7 @@ class LlamaR2T2 implements CaptionEngine {
   late final _feedNative=lib.lookupFunction<S Function(H,f.Pointer<f.Float>,f.Int32),S Function(H,f.Pointer<f.Float>,int)>('lc_llama_feed');
   late final _pollNative=lib.lookupFunction<S Function(H),S Function(H)>('lc_llama_poll');
   final int mode;
-  bool get asynchronous=>const {1001,1007,1010,1011,1012,1013,1014,1015,1016,1017,1018,1019,1020,1021,1022}.contains(mode);
+  bool get asynchronous=>const {1001,1007,1010,1011,1012,1013,1014,1015,1016,1017,1018,1019,1020,1021,1022,1023}.contains(mode);
   LlamaR2T2._(this.lib,this.mode);
   static LlamaR2T2 open(String path, int threads, int gpuLayers) {
     final engine=LlamaR2T2._(f.DynamicLibrary.open('libllama_bridge.so'),gpuLayers);
