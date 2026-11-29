@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <cstddef>
 #include <cmath>
 #if defined(__aarch64__) && defined(__ARM_NEON)
 #include <arm_neon.h>
@@ -90,14 +91,34 @@ inline void panel_dot(const uint8_t*row,const float*x,float*y,int k,int m,int st
     for(int base=0;base<k;base+=256,row+=110){
         const float d=half(uint16_t(row[108])|(uint16_t(row[109])<<8));
         for(int g=0;g<16;g++){
+            const float s=d*scale(row,g);
+#if defined(__aarch64__) && defined(__ARM_NEON)
+            const int i=g*16;
+            const uint8x16_t lo=vandq_u8(vshlq_u8(vld1q_u8(row+32+(i/128)*32+i%32),vdupq_n_s8(-2*((i/32)%4))),vdupq_n_u8(3));
+            const uint8x16_t hi=vandq_u8(vshlq_u8(vld1q_u8(row+i%32),vdupq_n_s8(-(i/32))),vdupq_n_u8(1));
+            const int8x16_t q=vreinterpretq_s8_u8(vsubq_u8(lo,vshlq_n_u8(veorq_u8(hi,vdupq_n_u8(1)),2)));
+            const int16x8_t q0=vmovl_s8(vget_low_s8(q)),q1=vmovl_s8(vget_high_s8(q));
+            const float32x4_t f0=vcvtq_f32_s32(vmovl_s16(vget_low_s16(q0)));
+            const float32x4_t f1=vcvtq_f32_s32(vmovl_s16(vget_high_s16(q0)));
+            const float32x4_t f2=vcvtq_f32_s32(vmovl_s16(vget_low_s16(q1)));
+            const float32x4_t f3=vcvtq_f32_s32(vmovl_s16(vget_high_s16(q1)));
+            for(int t=0;t<m;t++){
+                const float*a=x+size_t(t)*k+base+i;
+                auto v=vmulq_f32(f0,vld1q_f32(a));
+                v=vfmaq_f32(v,f1,vld1q_f32(a+4));
+                v=vfmaq_f32(v,f2,vld1q_f32(a+8));
+                v=vfmaq_f32(v,f3,vld1q_f32(a+12));
+                y[size_t(t)*stride]+=vaddvq_f32(v)*s;
+            }
+#else
             alignas(16) int8_t q[16];
             for(int j=0;j<16;j++)q[j]=int8_t(code(row,g*16+j));
-            const float s=d*scale(row,g);
             for(int t=0;t<m;t++){
-                const float*a=x+t*k+base+16*g;
+                const float*a=x+size_t(t)*k+base+16*g;
                 float acc=0;for(int j=0;j<16;j++)acc+=a[j]*q[j];
-                y[t*stride]+=acc*s;
+                y[size_t(t)*stride]+=acc*s;
             }
+#endif
         }
     }
 }
