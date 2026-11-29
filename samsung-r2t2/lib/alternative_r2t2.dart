@@ -161,7 +161,7 @@ class LlamaR2T2 implements CaptionEngine {
   void cancel(){if(_handle!=f.nullptr)lib.lookupFunction<f.Void Function(H),void Function(H)>('lc_llama_cancel')(_handle);}
   String timing(){
     final t=lib.lookupFunction<f.Double Function(H,f.Int32),double Function(H,int)>('lc_llama_timing');
-    return 'Encoder ${t(_handle,0).round()}ms · prefill ${t(_handle,1).round()}ms · generation ${t(_handle,2).round()}ms · overlaps ${t(_handle,3).round()}';
+    return 'Encoder ${t(_handle,0).round()}ms · prefill ${t(_handle,1).round()}ms · generation ${t(_handle,2).round()}ms · overlaps ${t(_handle,3).round()} · graph reuse ${t(_handle,4).round()} · GPU layers ${t(_handle,5).round()} · threads ${t(_handle,6).round()}';
   }
   @override
   String finish()=>_read(lib.lookupFunction<S Function(H),S Function(H)>('lc_llama_finish')(_handle));

@@ -6,6 +6,9 @@
 #include <thread>
 #include <mutex>
 #include <condition_variable>
+#include <fstream>
+#include <cmath>
+#include <limits>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -35,7 +38,9 @@ struct Engine {
     int dim=0,nv=0,pos=0;
     bool started=false;
     int projection=0;
-    bool parallel_head=false, pipeline=false, ended=false;
+    bool parallel_head=false, pipeline=false, ended=false, adaptive=false;
+    int chosen_threads=4,chosen_layers=0,thermal_status=-1;
+    llama_sampler* sampler=nullptr;
     int last_samples=-1;
     std::atomic<double> encoder_ms{0},prefill_ms{0},generate_ms{0};
     struct Encoded { std::vector<float> data; int frames=0, samples=0; };
@@ -54,6 +59,7 @@ struct Engine {
     ~Engine(){
         stop_pipeline(false);
         if(ctx)llama_free(ctx);
+        if(sampler)llama_sampler_free(sampler);
         if(model)llama_model_free(model);
         if(audio&&free_audio)free_audio(audio);
         if(lib)dlclose(lib);
@@ -122,7 +128,26 @@ struct Engine {
         Encoded result;result.frames=frames;result.samples=int(input.size());
         result.data.assign(e.get(),e.get()+size_t(frames)*dim);return result;
     }
+    int temperature_status(){
+        // Android's public thermal API; tolerate unavailable API/permissions.
+        void* lib=dlopen("libandroid.so",RTLD_NOW|RTLD_LOCAL);
+        if(!lib)return -1;
+        using Acquire=void*(*)();using Get=int(*)(void*);using Release=void(*)(void*);
+        auto acquire=reinterpret_cast<Acquire>(dlsym(lib,"AThermal_acquireManager"));
+        auto get=reinterpret_cast<Get>(dlsym(lib,"AThermal_getCurrentThermalStatus"));
+        auto release=reinterpret_cast<Release>(dlsym(lib,"AThermal_releaseManager"));
+        int status=-1;
+        if(acquire&&get&&release){auto mgr=acquire();if(mgr){status=get(mgr);release(mgr);}}
+        dlclose(lib);return status;
+    }
+    void tune_thermal(){
+        if(!adaptive)return;
+        thermal_status=temperature_status();
+        int n=thermal_status>=3?std::max(1,chosen_threads/2):chosen_threads;
+        llama_set_n_threads(ctx,n,n);
+    }
     void decode_encoded(const Encoded&enc,bool final){
+        tune_thermal();
         if(final && ended && last_samples==enc.samples){
             if(current.rfind(published,0)==0)published=current;
             return;
@@ -153,9 +178,12 @@ struct Engine {
         auto generation_start=Clock::now();
         ended=false;
         for(int i=0;i<32;i++){
-            const float* lg=llama_get_logits_ith(ctx,-1);
-            if(!lg)throw std::runtime_error("missing decoder logits");
-            auto id=llama_token(std::max_element(lg,lg+nv)-lg);
+            llama_token id=-1;
+            if(sampler)id=llama_get_sampled_token_ith(ctx,-1);
+            if(id<0){const float* lg=llama_get_logits_ith(ctx,-1);
+                if(!lg)throw std::runtime_error("missing decoder logits");
+                id=llama_token(std::max_element(lg,lg+nv)-lg);}
+            if(id<0||id>=nv)throw std::runtime_error("invalid token");
             if(llama_vocab_is_eog(vocab,id)){ended=true;break;}
             auto part=piece(id);
             if(part=="<|im_end|>"||part=="<|endoftext|>"||part.find('|')!=std::string::npos){ended=true;break;}
@@ -271,6 +299,12 @@ LC_EXPORT void* lc_llama_open(const char* path,int threads,int gpu_layers){
         if(!open||!e->encode||!e->free_audio)throw std::runtime_error("Crisp audio API unavailable");
         setenv("CRISP_AUDIO_WINDOWED_ATTN","1",1);
         setenv("LIVECHINESE_ACOUSTIC_CACHE","1",1);
+        const bool sdot=gpu_layers==1002;
+        e->adaptive=gpu_layers==1003;
+        const bool sampler_mode=gpu_layers==1004;
+        setenv("LIVECHINESE_Q3_SDOT",sdot?"1":"0",1);
+        if(sdot)gpu_layers=-3;
+        if(e->adaptive||sampler_mode)gpu_layers=0;
         e->pipeline=gpu_layers==1001;
         e->parallel_head=(gpu_layers==1000||e->pipeline) && threads>=4;
         if(gpu_layers==1000||gpu_layers==1001)gpu_layers=0;
@@ -281,11 +315,53 @@ LC_EXPORT void* lc_llama_open(const char* path,int threads,int gpu_layers){
             if(lc_projection_open(e->projection,threads))throw std::runtime_error(lc_projection_error());
             gpu_layers=0;
         }
-        auto mp=llama_model_default_params();mp.n_gpu_layers=gpu_layers;
-        e->model=llama_model_load_from_file(path,mp);
-        if(!e->model)throw std::runtime_error("Q3 decoder open failed");
-        auto cp=llama_context_default_params();cp.n_ctx=1024;cp.n_batch=128;cp.n_threads=e->parallel_head?threads-threads/2:threads;cp.n_threads_batch=cp.n_threads;
-        e->ctx=llama_init_from_model(e->model,cp);if(!e->ctx)throw std::runtime_error("decoder context allocation failed");
+        auto load=[&](int layers,int nthreads){
+            if(e->ctx){llama_free(e->ctx);e->ctx=nullptr;}
+            if(e->model){llama_model_free(e->model);e->model=nullptr;}
+            auto mp=llama_model_default_params();mp.n_gpu_layers=layers;
+            e->model=llama_model_load_from_file(path,mp);
+            if(!e->model)return false;
+            auto cp=llama_context_default_params();cp.n_ctx=1024;cp.n_batch=128;cp.n_threads=nthreads;cp.n_threads_batch=nthreads;cp.no_perf=false;
+            e->ctx=llama_init_from_model(e->model,cp);return e->ctx!=nullptr;
+        };
+        int nthreads=e->parallel_head?threads-threads/2:threads;
+        if(e->adaptive){
+            // Read available CPU capacities without hard-pinning the process.
+            std::vector<int> caps;
+            for(int i=0;i<64;i++){std::ifstream in("/sys/devices/system/cpu/cpu"+std::to_string(i)+"/cpu_capacity");int v=0;if(in>>v)caps.push_back(v);}
+            int big=0;if(!caps.empty()){int peak=*std::max_element(caps.begin(),caps.end());for(int v:caps)if(v==peak)big++;}
+            std::vector<int> counts={std::max(1,std::min(threads,big?big:2)),std::max(1,threads)};
+            std::sort(counts.begin(),counts.end());counts.erase(std::unique(counts.begin(),counts.end()),counts.end());
+            double best=std::numeric_limits<double>::infinity();int best_l=0,best_t=threads;
+            // Sequential loads of the same GGUF; no second checkpoint or simultaneous models.
+            for(int layers:{0,2,4}){
+                if(!load(layers,threads))continue;
+                e->dim=llama_model_n_embd(e->model);
+                std::vector<float> emb(size_t(e->dim)*4,0.01f);
+                for(int n:counts){
+                    llama_set_n_threads(e->ctx,n,n);llama_memory_clear(llama_get_memory(e->ctx),false);e->pos=0;
+                    try{
+                        e->batch(nullptr,emb.data(),4,true);
+                        auto t=Engine::Clock::now();
+                        for(int k=0;k<3;k++)e->batch(nullptr,emb.data(),1,true);
+                        double elapsed=Engine::elapsed(t);
+                        const float* lg=llama_get_logits_ith(e->ctx,-1);
+                        if(lg&&std::isfinite(lg[0])&&elapsed<best){best=elapsed;best_l=layers;best_t=n;}
+                    }catch(const std::exception&){}
+                }
+            }
+            if(!std::isfinite(best)||!load(best_l,best_t))throw std::runtime_error("auto calibration failed");
+            e->chosen_layers=best_l;e->chosen_threads=best_t;
+        }else{
+            if(!load(gpu_layers,nthreads))throw std::runtime_error("Q3 decoder/context open failed");
+            e->chosen_layers=gpu_layers;e->chosen_threads=nthreads;
+        }
+        e->pos=0;
+        if(sampler_mode){
+            e->sampler=llama_sampler_chain_init(llama_sampler_chain_default_params());
+            llama_sampler_chain_add(e->sampler,llama_sampler_init_greedy());
+            if(!llama_set_sampler(e->ctx,0,e->sampler))throw std::runtime_error("backend greedy sampling unavailable");
+        }
         e->vocab=llama_model_get_vocab(e->model);e->dim=llama_model_n_embd(e->model);e->nv=llama_vocab_n_tokens(e->vocab);
         e->head=e->tokens("<|im_start|>system\n<|im_end|>\n<|im_start|>user\n<|audio_start|>");
         e->tail=e->tokens("<|audio_end|><|im_end|>\n<|im_start|>assistant\nlanguage Chinese<asr_text>");
@@ -312,5 +388,5 @@ LC_EXPORT unsigned long lc_llama_projection_calls(){return lc_projection_calls()
 LC_EXPORT unsigned long lc_llama_packed_calls(){return lc_projection_packed_calls();}
 LC_EXPORT unsigned long lc_llama_runtime_calls(){return lc_projection_runtime_calls();}
 
-LC_EXPORT double lc_llama_timing(void*p,int stage){auto&e=*static_cast<Engine*>(p);return stage==0?e.encoder_ms.load():stage==1?e.prefill_ms.load():stage==2?e.generate_ms.load():double(e.overlaps.load());}
+LC_EXPORT double lc_llama_timing(void*p,int stage){auto&e=*static_cast<Engine*>(p);return stage==0?e.encoder_ms.load():stage==1?e.prefill_ms.load():stage==2?e.generate_ms.load():stage==3?double(e.overlaps.load()):stage==4?(e.pipeline?0:double(llama_perf_context(e.ctx).n_reused)):stage==5?e.chosen_layers:stage==6?e.chosen_threads:e.thermal_status;}
 LC_EXPORT void lc_llama_cancel(void*p){static_cast<Engine*>(p)->stop_pipeline(false);}
