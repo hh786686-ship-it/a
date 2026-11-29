@@ -806,13 +806,13 @@ class _LiveCaptionsState extends State<LiveCaptions> {
     appBar: AppBar(title: const Text('Live Chinese — R2T2'),
       backgroundColor: const Color(0xff243044), foregroundColor: Colors.white,
       actions: [IconButton(tooltip: 'Test hardware accelerators', icon: const Icon(Icons.memory), onPressed: (_loaded || _loadingModel || _downloading || _transferring || _updates != null) ? null : _testAccelerators), IconButton(tooltip: 'Manage downloaded models', icon: const Icon(Icons.storage), onPressed: (_loaded || _loadingModel || _downloading || _transferring || _checkingRecovery || _updates != null) ? null : _manageModels)]),
-    body: SafeArea(child: Padding(
+    body: SafeArea(child: SingleChildScrollView(
       padding: const EdgeInsets.all(16),
       child: Column(children: [
         const Text('Place your other phone on speaker beside this Samsung.',
           style: TextStyle(color: Colors.white70)),
         const SizedBox(height: 15),
-        Expanded(child: Container(
+        SizedBox(height: math.max(220.0, _font * 6.0 + 28), child: Container(
           width: double.infinity,
           padding: const EdgeInsets.all(14),
           decoration: BoxDecoration(color: const Color(0xff374151),
