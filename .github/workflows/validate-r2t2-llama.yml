@@ -6,6 +6,7 @@ on:
     paths:
       - '.github/workflows/validate-r2t2-llama.yml'
       - 'samsung-r2t2/scripts/repack_q3_llama.py'
+      - 'samsung-r2t2/scripts/patch_llama_direct_q3.py'
       - 'samsung-r2t2/native_llama/**'
 permissions:
   contents: read
@@ -24,12 +25,14 @@ jobs:
         run: |
           git clone https://github.com/ggml-org/llama.cpp.git /tmp/llama
           git -C /tmp/llama checkout ad6c66839af3c5646fba8c6c2e2087a1e4e38948
+          python3 samsung-r2t2/scripts/patch_llama_direct_q3.py /tmp/llama
           cmake -S /tmp/llama -B /tmp/llama/build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TOOLS=OFF -DLLAMA_BUILD_SERVER=OFF -DGGML_CUDA=OFF -DGGML_VULKAN=OFF
           cmake --build /tmp/llama/build --target llama -j 2
       - name: Verify embedding input and finite logits
         run: |
           c++ -O2 samsung-r2t2/native_llama/decoder_probe.cpp -I/tmp/llama/include -I/tmp/llama/ggml/include -L/tmp/llama/build/bin -Wl,-rpath,/tmp/llama/build/bin -l:libllama.so.0 -o /tmp/decoder-probe
           LD_LIBRARY_PATH=/tmp/llama/build/bin /tmp/decoder-probe /tmp/decoder.gguf
+          LD_LIBRARY_PATH=/tmp/llama/build/bin /tmp/decoder-probe /tmp/original.gguf
       - name: Build original Q3 audio encoder only
         run: |
           sudo apt-get update
@@ -48,7 +51,7 @@ jobs:
           ffmpeg -v error -i /tmp/mandarin.wav -ar 16000 -ac 1 -f f32le /tmp/mandarin.pcm
           c++ -O2 samsung-r2t2/native_llama/hybrid_decoder.cpp -I/tmp/llama/include -I/tmp/llama/ggml/include -L/tmp/llama/build/bin -Wl,-rpath,/tmp/llama/build/bin -l:libllama.so.0 -o /tmp/hybrid-decoder
           time /tmp/encoder /tmp/original.gguf /tmp/mandarin.pcm /tmp/embeddings.bin
-          time env LD_LIBRARY_PATH=/tmp/llama/build/bin /tmp/hybrid-decoder /tmp/decoder.gguf /tmp/embeddings.bin /tmp/transcript.txt
+          time env LD_LIBRARY_PATH=/tmp/llama/build/bin /tmp/hybrid-decoder /tmp/original.gguf /tmp/embeddings.bin /tmp/transcript.txt
           cat /tmp/transcript.txt
           python3 - <<'PY'
           import pathlib,re

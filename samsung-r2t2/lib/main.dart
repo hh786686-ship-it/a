@@ -103,7 +103,7 @@ void recognitionWorker(SendPort parent) async {
   final inbox = ReceivePort();
   parent.send(inbox.sendPort);
   CrispasrSession? session;
-  AlternativeR2T2? alternative;
+  CaptionEngine? alternative;
   int activeRun = -1;
   StreamingSession? nativeStream;
   int streamSamples = 0;
@@ -127,7 +127,9 @@ void recognitionWorker(SendPort parent) async {
         alternative?.close(); alternative=null;
         final alt=message['alternative'] as String? ?? '';
         if (alt.isNotEmpty) {
-          alternative=AlternativeR2T2.open(message['alternativePath'] as String,alt,message['threads'] as int? ?? 4);
+          alternative=alt.startsWith('llama-')
+              ? LlamaR2T2.open(message['path'] as String,message['threads'] as int? ?? 4,alt=='llama-vulkan'?4:0)
+              : AlternativeR2T2.open(message['alternativePath'] as String,alt,message['threads'] as int? ?? 4);
           parent.send({'type':'ready','kind':1,'nnapi':false});
           continue;
         }
@@ -749,7 +751,8 @@ class _LiveCaptionsState extends State<LiveCaptions> {
     final layers = _gpuLayers;
     setState(() => _status = 'Loading model ($layers GPU layers)…');
     try {
-      final alternativePath = _alternative.isEmpty ? '' : await _prepareAlternative(model);
+      if (_alternative.isNotEmpty && !_useQ3) throw StateError('Alternative engine requires the original Q3 model');
+      final alternativePath = _alternative.isEmpty || _alternative.startsWith('llama-') ? '' : await _prepareAlternative(model);
       if (layers > 0 || _useOnnx || _alternative.isNotEmpty) await _loadMarker!.writeAsString('experimental', flush: true);
       _updates = ReceivePort();
       _worker = await Isolate.spawn(recognitionWorker, _updates!.sendPort, onError: _updates!.sendPort, onExit: _updates!.sendPort);
@@ -768,7 +771,7 @@ class _LiveCaptionsState extends State<LiveCaptions> {
           switch (message['type']) {
             case 'ready':
               unawaited(_clearLoadMarker());
-              setState(() { _loadingModel = false; _loaded = true; _status = message['kind']==1 ? 'Alternative audio.cpp $_alternative ready. Tap Start listening.' : _useOnnx ? (message['nnapi'] == true ? 'NNAPI provider enabled + CPU decoder. Actual hardware placement unverified.' : 'ONNX CPU encoder + GGUF decoder ready.') : (layers > 0 ? '$layers GPU layers requested. Tap Start listening.' : 'CPU mode ready. Tap Start listening.'); });
+              setState(() { _loadingModel = false; _loaded = true; _status = message['kind']==1 ? 'Alternative $_alternative ready. Tap Start listening.' : _useOnnx ? (message['nnapi'] == true ? 'NNAPI provider enabled + CPU decoder. Actual hardware placement unverified.' : 'ONNX CPU encoder + GGUF decoder ready.') : (layers > 0 ? '$layers GPU layers requested. Tap Start listening.' : 'CPU mode ready. Tap Start listening.'); });
               break;
             case 'started':
               setState(() => _status = 'Listening to phone speaker…');
@@ -913,7 +916,7 @@ class _LiveCaptionsState extends State<LiveCaptions> {
         )),
         const SizedBox(height: 15),
         if (!_loaded && !_loadingModel && _updates == null && !_checkingRecovery)
-          DropdownButton<String>(dropdownColor: const Color(0xff243044), value: _alternative, style: const TextStyle(color: Colors.white), items: const [DropdownMenuItem(value:'',child:Text('CrispASR (default)')),DropdownMenuItem(value:'cpu',child:Text('audio.cpp CPU (experimental)')),DropdownMenuItem(value:'vulkan',child:Text('audio.cpp Vulkan (experimental)'))], onChanged: (_loaded || _loadingModel || _downloading || _transferring) ? null : (v) { if(v!=null) setState(() { _alternative=v; if(v.isNotEmpty) { _useQ3=true; _modelVerified=false; _useOnnx=false; _useNnapi=false; _gpuLayers=0; } }); }),
+          DropdownButton<String>(dropdownColor: const Color(0xff243044), value: _alternative, style: const TextStyle(color: Colors.white), items: const [DropdownMenuItem(value:'',child:Text('CrispASR (default)')),DropdownMenuItem(value:'cpu',child:Text('audio.cpp CPU (experimental)')),DropdownMenuItem(value:'vulkan',child:Text('audio.cpp Vulkan (experimental)')),DropdownMenuItem(value:'llama-cpu',child:Text('llama.cpp CPU (experimental)')),DropdownMenuItem(value:'llama-vulkan',child:Text('llama.cpp Vulkan 4 layers (experimental)'))], onChanged: (_loaded || _loadingModel || _downloading || _transferring) ? null : (v) { if(v!=null) setState(() { _alternative=v; if(v.isNotEmpty) { _useQ3=true; _modelVerified=false; _useOnnx=false; _useNnapi=false; _gpuLayers=0; } }); }),
           SwitchListTile(title: const Text('Use smaller Q3 model (off = original Q4)', style: TextStyle(color: Colors.white)), value: _useQ3, onChanged: (_loaded || _loadingModel || _downloading || _transferring || _checkingRecovery) ? null : (v) => setState(() { _useQ3 = v; _modelVerified = false; _progress = 0; _status = 'Model changed. Download or load the selected model.'; })),
           DropdownButton<int>(dropdownColor: const Color(0xff243044), value: _gpuLayers, style: const TextStyle(color: Colors.white), items: const [DropdownMenuItem(value: 0, child: Text('CPU only')), DropdownMenuItem(value: 1, child: Text('GPU 1 layer')), DropdownMenuItem(value: 2, child: Text('GPU 2 layers (default)')), DropdownMenuItem(value: 3, child: Text('GPU 3 layers')), DropdownMenuItem(value: 4, child: Text('GPU 4 layers')), DropdownMenuItem(value: 6, child: Text('GPU 6 layers')), DropdownMenuItem(value: 8, child: Text('GPU 8 layers')), DropdownMenuItem(value: 12, child: Text('GPU 12 layers')), DropdownMenuItem(value: 16, child: Text('GPU 16 layers'))], onChanged: (v) { if (v != null) setState(() => _gpuLayers = v); }),
         if (!_loaded && !_loadingModel && _updates == null && !_checkingRecovery) ...[

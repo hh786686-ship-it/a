@@ -20,7 +20,13 @@ final class BackendConfig extends f.Struct {
 }
 
 /// Owns one alternate engine session. All methods run in the recognition isolate.
-class AlternativeR2T2 {
+abstract class CaptionEngine {
+  void start();
+  String feed(Float32List pcm);
+  String finish();
+  void close();
+}
+class AlternativeR2T2 implements CaptionEngine {
   final f.DynamicLibrary lib;
   H _registry = f.nullptr, _model = f.nullptr, _session = f.nullptr;
   int samples = 0;
@@ -115,5 +121,50 @@ class AlternativeR2T2 {
     _free('audiocpp_session_free',_session); _session=f.nullptr;
     _free('audiocpp_model_free',_model); _model=f.nullptr;
     _free('audiocpp_registry_free',_registry); _registry=f.nullptr;
+  }
+}
+
+class LlamaR2T2 implements CaptionEngine {
+  final f.DynamicLibrary lib;
+  H _handle=f.nullptr;
+  LlamaR2T2._(this.lib);
+  static LlamaR2T2 open(String path, int threads, int gpuLayers) {
+    final engine=LlamaR2T2._(f.DynamicLibrary.open('libllama_bridge.so'));
+    final p=path.toNativeUtf8();
+    try {
+      engine._handle=engine.lib.lookupFunction<H Function(S,f.Int32,f.Int32),H Function(S,int,int)>('lc_llama_open')(p,threads,gpuLayers);
+      if(engine._handle==f.nullptr) throw engine._error();
+      return engine;
+    } finally { calloc.free(p); }
+  }
+  StateError _error() {
+    final p=lib.lookupFunction<S Function(),S Function()>('lc_llama_error')();
+    return StateError(p==f.nullptr?'llama.cpp failed':p.toDartString());
+  }
+  String _read(S p) {
+    if(p==f.nullptr) throw _error();
+    return p.toDartString();
+  }
+  @override
+  void start() {
+    if(lib.lookupFunction<f.Int32 Function(H),int Function(H)>('lc_llama_start')(_handle)!=0) throw _error();
+  }
+  @override
+  String feed(Float32List pcm) {
+    if(pcm.isEmpty) return '';
+    final p=calloc<f.Float>(pcm.length);
+    try {
+      p.asTypedList(pcm.length).setAll(0,pcm);
+      return _read(lib.lookupFunction<S Function(H,f.Pointer<f.Float>,f.Int32),S Function(H,f.Pointer<f.Float>,int)>('lc_llama_feed')(_handle,p,pcm.length));
+    } finally { calloc.free(p); }
+  }
+  @override
+  String finish()=>_read(lib.lookupFunction<S Function(H),S Function(H)>('lc_llama_finish')(_handle));
+  @override
+  void close(){
+    if(_handle!=f.nullptr) {
+      lib.lookupFunction<f.Void Function(H),void Function(H)>('lc_llama_close')(_handle);
+      _handle=f.nullptr;
+    }
   }
 }
