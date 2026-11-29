@@ -39,7 +39,12 @@ struct Engine {
     bool started=false;
     int projection=0;
     bool parallel_head=false, pipeline=false, ended=false, adaptive=false;
-    int chosen_threads=4,chosen_layers=0,thermal_status=-1;
+    int chosen_threads=4,chosen_layers=0;
+    std::atomic<int> thermal_status{-1};
+    int applied_threads=0;
+    std::chrono::steady_clock::time_point last_thermal_check{};
+    llama_batch reusable_batch{};
+    bool batch_allocated=false, batch_embeddings=false;
     llama_sampler* sampler=nullptr;
     int last_samples=-1;
     std::atomic<double> encoder_ms{0},prefill_ms{0},generate_ms{0};
@@ -58,6 +63,7 @@ struct Engine {
     std::string current,published;
     ~Engine(){
         stop_pipeline(false);
+        if(batch_allocated)llama_batch_free(reusable_batch);
         if(ctx)llama_free(ctx);
         if(sampler)llama_sampler_free(sampler);
         if(model)llama_model_free(model);
@@ -98,14 +104,19 @@ struct Engine {
     void batch(const llama_token *ids,const float *emb,int count,bool logits){
         for(int start=0;start<count;start+=128){
             int n=std::min(128,count-start);
-            auto b=llama_batch_init(n,emb?dim:0,1);b.n_tokens=n;
+            if(!batch_allocated || batch_embeddings!=(emb!=nullptr)){
+                if(batch_allocated)llama_batch_free(reusable_batch);
+                reusable_batch=llama_batch_init(128,emb?dim:0,1);
+                batch_allocated=true;batch_embeddings=emb!=nullptr;
+            }
+            auto &b=reusable_batch;b.n_tokens=n;
             for(int i=0;i<n;i++){
                 if(emb)std::copy_n(emb+size_t(start+i)*dim,dim,b.embd+size_t(i)*dim);
                 else b.token[i]=ids[start+i];
                 b.pos[i]=pos+i;b.n_seq_id[i]=1;b.seq_id[i][0]=0;
                 b.logits[i]=logits&&(start+i==count-1);
             }
-            int rc=llama_decode(ctx,b);llama_batch_free(b);
+            int rc=llama_decode(ctx,b);
             if(projection && *lc_projection_error())throw std::runtime_error(lc_projection_error());
             if(rc)throw std::runtime_error("llama decode failed: "+std::to_string(rc));
             pos+=n;
@@ -142,9 +153,12 @@ struct Engine {
     }
     void tune_thermal(){
         if(!adaptive)return;
-        thermal_status=temperature_status();
-        int n=thermal_status>=3?std::max(1,chosen_threads/2):chosen_threads;
-        llama_set_n_threads(ctx,n,n);
+        auto now=Clock::now();
+        if(now-last_thermal_check<std::chrono::seconds(2))return;
+        last_thermal_check=now;
+        thermal_status.store(temperature_status());
+        int n=thermal_status.load()>=3?std::max(1,chosen_threads/2):chosen_threads;
+        if(n!=applied_threads){llama_set_n_threads(ctx,n,n);applied_threads=n;}
     }
     void decode_encoded(const Encoded&enc,bool final){
         tune_thermal();
@@ -299,18 +313,19 @@ LC_EXPORT void* lc_llama_open(const char* path,int threads,int gpu_layers){
         if(!open||!e->encode||!e->free_audio)throw std::runtime_error("Crisp audio API unavailable");
         setenv("CRISP_AUDIO_WINDOWED_ATTN","1",1);
         setenv("LIVECHINESE_ACOUSTIC_CACHE","1",1);
+        const bool combined=gpu_layers==1007;
         const bool sdot=gpu_layers==1002;
-        e->adaptive=gpu_layers==1003;
-        const bool sampler_mode=gpu_layers==1004;
+        e->adaptive=gpu_layers==1003||combined;
+        const bool sampler_mode=gpu_layers==1004||combined;
         const bool fusion=gpu_layers==1005;
-        const bool mel=gpu_layers==1006;
+        const bool mel=gpu_layers==1006||combined;
         setenv("LIVECHINESE_Q3_FUSED",fusion?"1":"0",1);
         setenv("LIVECHINESE_INCREMENTAL_MEL",mel?"1":"0",1);
         if(fusion||mel)gpu_layers=0;
         setenv("LIVECHINESE_Q3_SDOT",sdot?"1":"0",1);
         if(sdot)gpu_layers=-3;
         if(e->adaptive||sampler_mode)gpu_layers=0;
-        e->pipeline=gpu_layers==1001;
+        e->pipeline=gpu_layers==1001||combined;
         e->parallel_head=(gpu_layers==1000||e->pipeline) && threads>=4;
         if(gpu_layers==1000||gpu_layers==1001)gpu_layers=0;
         e->audio=open(path,e->parallel_head?threads/2:threads);if(!e->audio)throw std::runtime_error("Q3 audio open failed");
@@ -329,18 +344,19 @@ LC_EXPORT void* lc_llama_open(const char* path,int threads,int gpu_layers){
             auto cp=llama_context_default_params();cp.n_ctx=1024;cp.n_batch=128;cp.n_threads=nthreads;cp.n_threads_batch=nthreads;cp.no_perf=false;
             e->ctx=llama_init_from_model(e->model,cp);return e->ctx!=nullptr;
         };
-        int nthreads=e->parallel_head?threads-threads/2:threads;
+        int nthreads=std::max(1,e->parallel_head?threads-threads/2:threads);
         if(e->adaptive){
             // Read available CPU capacities without hard-pinning the process.
             std::vector<int> caps;
             for(int i=0;i<64;i++){std::ifstream in("/sys/devices/system/cpu/cpu"+std::to_string(i)+"/cpu_capacity");int v=0;if(in>>v)caps.push_back(v);}
             int big=0;if(!caps.empty()){int peak=*std::max_element(caps.begin(),caps.end());for(int v:caps)if(v==peak)big++;}
-            std::vector<int> counts={std::max(1,std::min(threads,big?big:2)),std::max(1,threads)};
+            std::vector<int> counts={std::max(1,std::min(nthreads,big?big:2)),nthreads};
             std::sort(counts.begin(),counts.end());counts.erase(std::unique(counts.begin(),counts.end()),counts.end());
-            double best=std::numeric_limits<double>::infinity();int best_l=0,best_t=threads;
+            double best=std::numeric_limits<double>::infinity();int best_l=0,best_t=nthreads;
+            std::vector<llama_token> reference;
             // Sequential loads of the same GGUF; no second checkpoint or simultaneous models.
             for(int layers:{0,2,4}){
-                if(!load(layers,threads))continue;
+                if(!load(layers,nthreads))continue;
                 e->dim=llama_model_n_embd(e->model);
                 std::vector<float> emb(size_t(e->dim)*4,0.01f);
                 for(int n:counts){
@@ -348,10 +364,18 @@ LC_EXPORT void* lc_llama_open(const char* path,int threads,int gpu_layers){
                     try{
                         e->batch(nullptr,emb.data(),4,true);
                         auto t=Engine::Clock::now();
-                        for(int k=0;k<3;k++)e->batch(nullptr,emb.data(),1,true);
+                        std::vector<llama_token> signature;
+                        const int vocab_size=llama_vocab_n_tokens(llama_model_get_vocab(e->model));
+                        for(int k=0;k<3;k++){
+                            e->batch(nullptr,emb.data(),1,true);
+                            const float* lg=llama_get_logits_ith(e->ctx,-1);
+                            if(!lg||vocab_size<=0||!std::all_of(lg,lg+vocab_size,[](float v){return std::isfinite(v);}))break;
+                            signature.push_back(llama_token(std::max_element(lg,lg+vocab_size)-lg));
+                        }
                         double elapsed=Engine::elapsed(t);
-                        const float* lg=llama_get_logits_ith(e->ctx,-1);
-                        if(lg&&std::isfinite(lg[0])&&elapsed<best){best=elapsed;best_l=layers;best_t=n;}
+                        if(signature.size()!=3)continue;
+                        if(reference.empty()&&layers==0)reference=signature;
+                        if(signature==reference&&elapsed<best){best=elapsed;best_l=layers;best_t=n;}
                     }catch(const std::exception&){}
                 }
             }
@@ -393,5 +417,5 @@ LC_EXPORT unsigned long lc_llama_projection_calls(){return lc_projection_calls()
 LC_EXPORT unsigned long lc_llama_packed_calls(){return lc_projection_packed_calls();}
 LC_EXPORT unsigned long lc_llama_runtime_calls(){return lc_projection_runtime_calls();}
 
-LC_EXPORT double lc_llama_timing(void*p,int stage){auto&e=*static_cast<Engine*>(p);return stage==0?e.encoder_ms.load():stage==1?e.prefill_ms.load():stage==2?e.generate_ms.load():stage==3?double(e.overlaps.load()):stage==4?(e.pipeline?0:double(llama_perf_context(e.ctx).n_reused)):stage==5?e.chosen_layers:stage==6?e.chosen_threads:e.thermal_status;}
+LC_EXPORT double lc_llama_timing(void*p,int stage){auto&e=*static_cast<Engine*>(p);return stage==0?e.encoder_ms.load():stage==1?e.prefill_ms.load():stage==2?e.generate_ms.load():stage==3?double(e.overlaps.load()):stage==4?(e.pipeline?0:double(llama_perf_context(e.ctx).n_reused)):stage==5?e.chosen_layers:stage==6?e.chosen_threads:e.thermal_status.load();}
 LC_EXPORT void lc_llama_cancel(void*p){static_cast<Engine*>(p)->stop_pipeline(false);}
