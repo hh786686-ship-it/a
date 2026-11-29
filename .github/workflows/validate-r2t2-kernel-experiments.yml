@@ -5,6 +5,9 @@ on:
     branches: [build-r2t2-samsung-a16-20261124]
     paths:
       - 'samsung-r2t2/native_llama/q3_direct.comp'
+      - 'samsung-r2t2/native_llama/q3_vulkan.h'
+      - 'samsung-r2t2/native_llama/test_q3_vulkan.cpp'
+      - 'samsung-r2t2/native_llama/packed_q3.h'
       - 'samsung-r2t2/scripts/patch_incremental_mel.py'
       - '.github/workflows/validate-r2t2-kernel-experiments.yml'
 permissions:
@@ -14,11 +17,16 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: sudo apt-get update && sudo apt-get install -y glslc spirv-tools
+      - run: sudo apt-get update && sudo apt-get install -y glslc spirv-tools libvulkan-dev mesa-vulkan-drivers
       - run: |
           glslc --target-env=vulkan1.1 -O samsung-r2t2/native_llama/q3_direct.comp -o /tmp/q3.spv
           spirv-val --target-env vulkan1.1 /tmp/q3.spv
-          echo "SPIR-V validation only; no GPU timing or numerical execution"
+          python3 -c 'import struct,pathlib; b=pathlib.Path("/tmp/q3.spv").read_bytes(); pathlib.Path("/tmp/q3_spv.h").write_text("#pragma once\n#include <cstdint>\nstatic const uint32_t lc_q3_spv[]={"+",".join(map(str,struct.unpack("<"+"I"*(len(b)//4),b)))+"};\n")'
+          c++ -std=c++17 -O2 -I/tmp samsung-r2t2/native_llama/test_q3_vulkan.cpp -lvulkan -o /tmp/q3-test
+          export VK_ICD_FILENAMES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' | head -1)"
+          test -n "$VK_ICD_FILENAMES"
+          /tmp/q3-test
+          echo "Software Vulkan numerical execution only; not Mali GPU performance"
   mel:
     runs-on: ubuntu-latest
     steps:
