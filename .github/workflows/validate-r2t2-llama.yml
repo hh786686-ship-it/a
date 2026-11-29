@@ -6,13 +6,13 @@ on:
     paths:
       - '.github/workflows/validate-r2t2-llama.yml'
       - 'samsung-r2t2/scripts/repack_q3_llama.py'
-      - 'samsung-r2t2/native_llama/decoder_probe.cpp'
+      - 'samsung-r2t2/native_llama/**'
 permissions:
   contents: read
 jobs:
   decoder:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
       - name: Download exact original checkpoint on runner only
@@ -30,3 +30,29 @@ jobs:
         run: |
           c++ -O2 samsung-r2t2/native_llama/decoder_probe.cpp -I/tmp/llama/include -I/tmp/llama/ggml/include -L/tmp/llama/build/bin -Wl,-rpath,/tmp/llama/build/bin -l:libllama.so.0 -o /tmp/decoder-probe
           LD_LIBRARY_PATH=/tmp/llama/build/bin /tmp/decoder-probe /tmp/decoder.gguf
+      - name: Build original Q3 audio encoder only
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y espeak-ng ffmpeg
+          git clone --depth 1 --branch v0.8.55 --recurse-submodules --shallow-submodules https://github.com/CrispStrobe/CrispASR.git /tmp/crisp
+          cp samsung-r2t2/native_llama/encoder.cpp /tmp/crisp/lc_encoder.cpp
+          printf '\nadd_executable(lc_encoder lc_encoder.cpp)\ntarget_link_libraries(lc_encoder PRIVATE crisp_audio)\n' >> /tmp/crisp/CMakeLists.txt
+          cmake -S /tmp/crisp -B /tmp/crisp/build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DCRISPASR_BUILD_TESTS=OFF -DCRISPASR_BUILD_EXAMPLES=OFF -DCRISPASR_BUILD_SERVER=OFF -DGGML_VULKAN=OFF -DGGML_CUDA=OFF
+          cmake --build /tmp/crisp/build --target lc_encoder -j 2
+          encoder=$(find /tmp/crisp/build -type f -name lc_encoder -perm -u+x | head -1)
+          test -n "$encoder"
+          cp "$encoder" /tmp/encoder
+      - name: Real Mandarin audio through original Q3 encoder and llama decoder
+        run: |
+          espeak-ng -v cmn -w /tmp/mandarin.wav '你好，今天天气很好。'
+          ffmpeg -v error -i /tmp/mandarin.wav -ar 16000 -ac 1 -f f32le /tmp/mandarin.pcm
+          c++ -O2 samsung-r2t2/native_llama/hybrid_decoder.cpp -I/tmp/llama/include -I/tmp/llama/ggml/include -L/tmp/llama/build/bin -Wl,-rpath,/tmp/llama/build/bin -l:libllama.so.0 -o /tmp/hybrid-decoder
+          time /tmp/encoder /tmp/original.gguf /tmp/mandarin.pcm /tmp/embeddings.bin
+          time env LD_LIBRARY_PATH=/tmp/llama/build/bin /tmp/hybrid-decoder /tmp/decoder.gguf /tmp/embeddings.bin /tmp/transcript.txt
+          cat /tmp/transcript.txt
+          python3 - <<'PY'
+          import pathlib,re
+          text=pathlib.Path('/tmp/transcript.txt').read_text()
+          assert re.search(r'[\u3400-\u9fff]',text),repr(text)
+          print('Mandarin output present; accuracy and phone latency not established')
+          PY
