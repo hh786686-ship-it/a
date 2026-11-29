@@ -207,9 +207,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create samsung-r2t2-a16-v0.41.0 \
+          gh release create samsung-r2t2-a16-v0.42.0 \
             build/app/outputs/flutter-apk/app-release.apk#LiveChinese-R2T2-A16.apk \
             --target "$GITHUB_SHA" \
-            --title "Live Chinese R2T2 – Samsung A16 v0.41.0" \
-            --notes "Exact embedding-prefix KV reuse; R2T2 pipe wait termination; rollback slower graph and speculative paths; bounded audio backlog. Same Q3 GGUF. Device performance unverified." \
+            --title "Live Chinese R2T2 – Samsung A16 v0.42.0" \
+            --notes "Native R2T2 streaming, exact completed acoustic window cache, exact prompt prefix reuse, WAIT termination and bounded utterances. Same Q3 model. Device performance unverified." \
             --prerelease

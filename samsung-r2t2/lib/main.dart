@@ -103,9 +103,16 @@ void recognitionWorker(SendPort parent) async {
   parent.send(inbox.sendPort);
   CrispasrSession? session;
   int activeRun = -1;
+  StreamingSession? nativeStream;
+  int streamSamples = 0;
+  String streamText = '';
+  String committedText = '';
+  bool nativeEnabled = true;
   double noiseFloor = 0.0000001;
 
   void closeStream() {
+    nativeStream?.close(); nativeStream = null;
+    streamSamples = 0; streamText = ''; committedText = '';
     activeRun = -1;
   }
 
@@ -115,6 +122,8 @@ void recognitionWorker(SendPort parent) async {
       try {
         session?.close();
         final layers = message['layers'] as int? ?? 0;
+        nativeEnabled = layers == 0 && (message['onnxPath'] as String? ?? '').isEmpty;
+        setNativeEnv('LIVECHINESE_ACOUSTIC_CACHE', nativeEnabled ? '1' : '0');
         if (layers > 0) setGpuBackend('vulkan');
         // Native cache environment is configured before the session opens.
         // Windowed encoder passed the Q3 Mandarin accuracy benchmark.
@@ -153,6 +162,7 @@ void recognitionWorker(SendPort parent) async {
         closeStream();
         activeRun = run;
         noiseFloor = 0.0000001;
+        if (nativeEnabled) nativeStream = session!.openStream(stepMs: 800, lengthMs: 12000, language: 'zh');
         parent.send({'type': 'started', 'run': run});
       } catch (e) {
         closeStream();
@@ -178,7 +188,21 @@ void recognitionWorker(SendPort parent) async {
         for (final sample in pcm) { peak = math.max(peak, sample.abs()); }
         final speech = mean >= math.max(0.000004, noiseFloor * 4) || (peak >= 0.025 && mean >= 0.000001);
         if (!speech) noiseFloor = noiseFloor * 0.9 + mean * 0.1;
-        if (speech) {
+        if (nativeStream != null) {
+          // Retain continuous PCM; do not renormalize individual chunks.
+          final update = nativeStream!.feed(pcm);
+          streamSamples += n;
+          if (update != null) streamText = update.text;
+          if (streamSamples >= 192000 || (!speech && streamSamples >= 32000)) {
+            final end = nativeStream!.flush();
+            if (end != null) streamText = end.text;
+            committedText += streamText;
+            nativeStream!.close();
+            nativeStream = session!.openStream(stepMs: 800, lengthMs: 12000, language: 'zh');
+            streamSamples = 0; streamText = '';
+          }
+          parent.send({'type':'cumulativeCaption','run':run,'text':committedText + streamText});
+        } else if (speech) {
           // Normalize quiet speech without amplifying rejected silence.
           final gain = math.min(8.0, math.min(0.06 / math.sqrt(mean), 0.95 / math.max(peak, 0.000001)));
           if (gain > 1.0) { for (var i = 0; i < n; i++) { pcm[i] *= gain; } }
@@ -354,10 +378,10 @@ class _LiveCaptionsState extends State<LiveCaptions> {
   }
 
   void _pumpAudio() {
-    if (!_listening || _inFlight || _pendingAudio.length < 64000) return;
+    if (!_listening || _inFlight || _pendingAudio.length < 25600) return;
     final queued = _pendingAudio.takeBytes();
     // Fixed two-second context reduces clipped words and repeated prompt overhead.
-    final count = math.min(queued.length ~/ 2 * 2, 64000);
+    final count = math.min(queued.length ~/ 2 * 2, 25600);
     _inFlight = true;
     _decodeStart = DateTime.now();
     _decodePhase = 'Queued for worker';
@@ -710,6 +734,9 @@ class _LiveCaptionsState extends State<LiveCaptions> {
               break;
             case 'timing':
               setState(() => _nativeTiming = message['text'] as String);
+              break;
+            case 'cumulativeCaption':
+              if (_listening) { setState(() => _captions.accept(message['text'] as String)); unawaited(_syncOverlay()); }
               break;
             case 'processed':
               _decodeStart = null;
