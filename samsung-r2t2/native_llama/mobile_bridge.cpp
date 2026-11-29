@@ -1,4 +1,6 @@
 #include "llama.h"
+#include "ggml-cpu.h"
+#include <sched.h>
 #include <algorithm>
 #include <future>
 #include <chrono>
@@ -45,6 +47,8 @@ struct Engine {
     std::chrono::steady_clock::time_point last_thermal_check{};
     llama_batch reusable_batch{};
     bool batch_allocated=false, batch_embeddings=false;
+    ggml_threadpool_t tuned_pool=nullptr;
+    std::atomic<int64_t> graph_reuses{0};
     llama_sampler* sampler=nullptr;
     int last_samples=-1;
     std::atomic<double> encoder_ms{0},prefill_ms{0},generate_ms{0};
@@ -64,7 +68,8 @@ struct Engine {
     ~Engine(){
         stop_pipeline(false);
         if(batch_allocated)llama_batch_free(reusable_batch);
-        if(ctx)llama_free(ctx);
+        if(ctx){if(tuned_pool)llama_detach_threadpool(ctx);llama_free(ctx);}
+        if(tuned_pool)ggml_threadpool_free(tuned_pool);
         if(sampler)llama_sampler_free(sampler);
         if(model)llama_model_free(model);
         if(audio&&free_audio)free_audio(audio);
@@ -151,6 +156,30 @@ struct Engine {
         if(acquire&&get&&release){auto mgr=acquire();if(mgr){status=get(mgr);release(mgr);}}
         dlclose(lib);return status;
     }
+    void attach_tuned_pool(){
+        if(!adaptive||!ctx||chosen_threads<1)return;
+        cpu_set_t allowed;CPU_ZERO(&allowed);
+        if(sched_getaffinity(0,sizeof(allowed),&allowed))return;
+        std::vector<std::pair<int,int>> ranked;
+        for(int i=0;i<std::min(int(GGML_MAX_N_THREADS),int(CPU_SETSIZE));i++){
+            if(!CPU_ISSET(i,&allowed))continue;
+            int cap=0;
+            std::ifstream capacity("/sys/devices/system/cpu/cpu"+std::to_string(i)+"/cpu_capacity");
+            if(!(capacity>>cap)){
+                std::ifstream freq("/sys/devices/system/cpu/cpu"+std::to_string(i)+"/cpufreq/cpuinfo_max_freq");
+                freq>>cap;
+            }
+            ranked.emplace_back(cap,i);
+        }
+        if(ranked.empty())return;
+        std::sort(ranked.begin(),ranked.end(),[](auto a,auto b){return a.first>b.first;});
+        int n=std::min(chosen_threads,int(ranked.size()));
+        auto pp=ggml_threadpool_params_default(n);
+        for(int j=0;j<n;j++)pp.cpumask[ranked[j].second]=true;
+        pp.strict_cpu=true;pp.poll=20;
+        tuned_pool=ggml_threadpool_new(&pp);
+        if(tuned_pool){chosen_threads=n;llama_attach_threadpool(ctx,tuned_pool,tuned_pool);llama_set_n_threads(ctx,n,n);applied_threads=n;}
+    }
     void tune_thermal(){
         if(!adaptive)return;
         auto now=Clock::now();
@@ -205,6 +234,7 @@ struct Engine {
         }
         if(projection && lc_projection_calls()==projection_before)throw std::runtime_error("Selected projection backend did not execute");
         generate_ms=ms(generation_start);last_samples=enc.samples;
+        graph_reuses.store(llama_perf_context(ctx).n_reused);
         previous=ids;current=decode_text(ids);
         if(final){if(current.rfind(published,0)==0)published=current;return;}
         if(ids.size()>2)ids.resize(ids.size()-2);else ids.clear();
@@ -314,15 +344,19 @@ LC_EXPORT void* lc_llama_open(const char* path,int threads,int gpu_layers){
         setenv("CRISP_AUDIO_WINDOWED_ATTN","1",1);
         setenv("LIVECHINESE_ACOUSTIC_CACHE","1",1);
         const bool combined=gpu_layers==1007;
-        const bool sdot=gpu_layers==1002;
+        const bool fused_repacked=gpu_layers==1012;
+        const bool vulkan_stream=gpu_layers==1013;
+        const bool sdot_stream=gpu_layers==1014;
+        const bool auto_layers=gpu_layers==1003||combined;
+        const bool sdot=gpu_layers==1002||sdot_stream;
         const bool packed=gpu_layers==1008;
-        const bool vulkan_q3=gpu_layers==1009;
+        const bool vulkan_q3=gpu_layers==1009||vulkan_stream;
         const bool fused_stream=gpu_layers==1010;
-        const bool repacked_stream=gpu_layers==1011;
-        e->adaptive=gpu_layers==1003||combined;
-        const bool sampler_mode=gpu_layers==1004||combined;
-        const bool fusion=gpu_layers==1005||fused_stream;
-        const bool mel=gpu_layers==1006||combined||fused_stream||repacked_stream;
+        const bool repacked_stream=gpu_layers==1011||fused_repacked;
+        e->adaptive=auto_layers||fused_repacked||vulkan_stream||sdot_stream;
+        const bool sampler_mode=gpu_layers==1004||combined||fused_repacked||vulkan_stream;
+        const bool fusion=gpu_layers==1005||fused_stream||fused_repacked;
+        const bool mel=gpu_layers==1006||combined||fused_stream||repacked_stream||vulkan_stream||sdot_stream;
         setenv("LIVECHINESE_Q3_FUSED",fusion?"1":"0",1);
         setenv("LIVECHINESE_INCREMENTAL_MEL",mel?"1":"0",1);
         if(fusion||mel)gpu_layers=0;
@@ -330,8 +364,8 @@ LC_EXPORT void* lc_llama_open(const char* path,int threads,int gpu_layers){
         if(sdot||packed)gpu_layers=-4;
         if(vulkan_q3)gpu_layers=-5;
         if(repacked_stream)gpu_layers=-6;
-        if(e->adaptive||sampler_mode)gpu_layers=0;
-        e->pipeline=gpu_layers==1001||combined||fused_stream||repacked_stream;
+        if(auto_layers||(!fused_repacked&&!vulkan_stream&&sampler_mode))gpu_layers=0;
+        e->pipeline=gpu_layers==1001||combined||fused_stream||repacked_stream||vulkan_stream||sdot_stream;
         e->parallel_head=(gpu_layers==1000||e->pipeline) && threads>=4;
         if(gpu_layers==1000||gpu_layers==1001)gpu_layers=0;
         e->audio=open(path,e->parallel_head?threads/2:threads);if(!e->audio)throw std::runtime_error("Q3 audio open failed");
@@ -351,7 +385,7 @@ LC_EXPORT void* lc_llama_open(const char* path,int threads,int gpu_layers){
             e->ctx=llama_init_from_model(e->model,cp);return e->ctx!=nullptr;
         };
         int nthreads=std::max(1,e->parallel_head?threads-threads/2:threads);
-        if(e->adaptive){
+        if(auto_layers){
             // Read available CPU capacities without hard-pinning the process.
             std::vector<int> caps;
             for(int i=0;i<64;i++){std::ifstream in("/sys/devices/system/cpu/cpu"+std::to_string(i)+"/cpu_capacity");int v=0;if(in>>v)caps.push_back(v);}
@@ -391,11 +425,12 @@ LC_EXPORT void* lc_llama_open(const char* path,int threads,int gpu_layers){
             if(!load(gpu_layers,nthreads))throw std::runtime_error("Q3 decoder/context open failed");
             e->chosen_layers=gpu_layers;e->chosen_threads=nthreads;
         }
+        e->attach_tuned_pool();
         e->pos=0;
         if(sampler_mode){
             e->sampler=llama_sampler_chain_init(llama_sampler_chain_default_params());
             llama_sampler_chain_add(e->sampler,llama_sampler_init_greedy());
-            if(!llama_set_sampler(e->ctx,0,e->sampler))throw std::runtime_error("backend greedy sampling unavailable");
+            if(!llama_set_sampler(e->ctx,0,e->sampler)){llama_sampler_free(e->sampler);e->sampler=nullptr;}
         }
         e->vocab=llama_model_get_vocab(e->model);e->dim=llama_model_n_embd(e->model);e->nv=llama_vocab_n_tokens(e->vocab);
         e->head=e->tokens("<|im_start|>system\n<|im_end|>\n<|im_start|>user\n<|audio_start|>");
@@ -432,5 +467,5 @@ LC_EXPORT unsigned long lc_llama_projection_calls(){return lc_projection_calls()
 LC_EXPORT unsigned long lc_llama_packed_calls(){return lc_projection_packed_calls();}
 LC_EXPORT unsigned long lc_llama_runtime_calls(){return lc_projection_runtime_calls();}
 
-LC_EXPORT double lc_llama_timing(void*p,int stage){auto&e=*static_cast<Engine*>(p);return stage==0?e.encoder_ms.load():stage==1?e.prefill_ms.load():stage==2?e.generate_ms.load():stage==3?double(e.overlaps.load()):stage==4?(e.pipeline?0:double(llama_perf_context(e.ctx).n_reused)):stage==5?e.chosen_layers:stage==6?e.chosen_threads:e.thermal_status.load();}
+LC_EXPORT double lc_llama_timing(void*p,int stage){auto&e=*static_cast<Engine*>(p);return stage==0?e.encoder_ms.load():stage==1?e.prefill_ms.load():stage==2?e.generate_ms.load():stage==3?double(e.overlaps.load()):stage==4?double(e.graph_reuses.load()):stage==5?e.chosen_layers:stage==6?e.chosen_threads:e.thermal_status.load();}
 LC_EXPORT void lc_llama_cancel(void*p){static_cast<Engine*>(p)->stop_pipeline(false);}
