@@ -207,9 +207,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create samsung-r2t2-a16-v0.38.0 \
+          gh release create samsung-r2t2-a16-v0.39.0 \
             build/app/outputs/flutter-apk/app-release.apk#LiveChinese-R2T2-A16.apk \
             --target "$GITHUB_SHA" \
-            --title "Live Chinese R2T2 – Samsung A16 v0.38.0" \
-            --notes "Persistent CPU worker pool and frequency-ranked allowed-core affinity where Android exposes topology; KleidiAI disabled. Original model and overlay unchanged. Device performance unverified; other advanced methods not implemented." \
+            --title "Live Chinese R2T2 – Samsung A16 v0.39.0" \
+            --notes "Revert CPU affinity and persistent worker pool. Reusable masked fixed-bucket CPU decoder graphs for Q8 KV; unchanged model and overlay. Device performance and accuracy unverified. Other advanced methods not implemented." \
             --prerelease
