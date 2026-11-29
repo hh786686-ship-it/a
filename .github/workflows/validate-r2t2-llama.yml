@@ -1,0 +1,32 @@
+name: Validate original Q3 with llama.cpp decoder
+on:
+  workflow_dispatch:
+  push:
+    branches: [build-r2t2-samsung-a16-20261124]
+    paths:
+      - '.github/workflows/validate-r2t2-llama.yml'
+      - 'samsung-r2t2/scripts/repack_q3_llama.py'
+      - 'samsung-r2t2/native_llama/decoder_probe.cpp'
+permissions:
+  contents: read
+jobs:
+  decoder:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download exact original checkpoint on runner only
+        run: |
+          curl -fL --retry 3 https://github.com/hh786686-ship-it/a/releases/download/samsung-r2t2-a16-v0.24.0/confucius4-r2t2-q3_k.gguf -o /tmp/original.gguf
+          echo '95f7fb5d4d2d52abbfbb86157a7cbdff0ac58be4c983a3fb40c89fbe0fcf86cb  /tmp/original.gguf' | sha256sum -c -
+          python3 samsung-r2t2/scripts/repack_q3_llama.py /tmp/original.gguf /tmp/decoder.gguf
+      - name: Build pinned llama.cpp
+        run: |
+          git clone https://github.com/ggml-org/llama.cpp.git /tmp/llama
+          git -C /tmp/llama checkout ad6c66839af3c5646fba8c6c2e2087a1e4e38948
+          cmake -S /tmp/llama -B /tmp/llama/build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TOOLS=OFF -DLLAMA_BUILD_SERVER=OFF -DGGML_CUDA=OFF -DGGML_VULKAN=OFF
+          cmake --build /tmp/llama/build --target llama -j 2
+      - name: Verify embedding input and finite logits
+        run: |
+          c++ -O2 samsung-r2t2/native_llama/decoder_probe.cpp -I/tmp/llama/include -I/tmp/llama/ggml/include -L/tmp/llama/build/bin -Wl,-rpath,/tmp/llama/build/bin -llama -o /tmp/decoder-probe
+          LD_LIBRARY_PATH=/tmp/llama/build/bin /tmp/decoder-probe /tmp/decoder.gguf
