@@ -79,7 +79,7 @@ jobs:
             -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-29 \
             -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DCMAKE_CXX_SCAN_FOR_MODULES=OFF -DCMAKE_CXX_MODULE_STD=OFF -DCMAKE_CXX_COMPILER_IMPORT_STD= \
             -DCRISPASR_BUILD_TESTS=OFF -DCRISPASR_BUILD_EXAMPLES=OFF -DCRISPASR_BUILD_SERVER=OFF \
-            -DGGML_CPU_ARM_ARCH=armv8.2-a+dotprod -DGGML_VULKAN=ON -DVulkan_INCLUDE_DIR=/tmp/vulkan-headers/include -DCMAKE_CXX_FLAGS="-I/tmp/vulkan-headers/include -I/tmp/lc-ort-headers" -DCMAKE_C_FLAGS=-I/tmp/vulkan-headers/include -DSPIRV-Headers_DIR="$(dirname "$spirv_config")" -DCMAKE_FIND_ROOT_PATH_MODE_PACKAGE=BOTH -DVulkan_GLSLC_EXECUTABLE="$(command -v glslc)"
+            -DGGML_CPU_ARM_ARCH=armv8.2-a+dotprod -DGGML_CPU_KLEIDIAI=ON -DGGML_CPU_REPACK=ON -DGGML_VULKAN=ON -DVulkan_INCLUDE_DIR=/tmp/vulkan-headers/include -DCMAKE_CXX_FLAGS="-I/tmp/vulkan-headers/include -I/tmp/lc-ort-headers" -DCMAKE_C_FLAGS=-I/tmp/vulkan-headers/include -DSPIRV-Headers_DIR="$(dirname "$spirv_config")" -DCMAKE_FIND_ROOT_PATH_MODE_PACKAGE=BOTH -DVulkan_GLSLC_EXECUTABLE="$(command -v glslc)"
           cmake --build /tmp/crispasr-vulkan/build --target crispasr-lib -j 2
           dest="$PWD/android/app/src/main/jniLibs/arm64-v8a"
           find /tmp/crispasr-vulkan/build/src /tmp/crispasr-vulkan/build/ggml/src -name 'lib*.so' -exec cp -L {} "$dest/" \;
@@ -207,9 +207,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create samsung-r2t2-a16-v0.36.0 \
+          gh release create samsung-r2t2-a16-v0.37.0 \
             build/app/outputs/flutter-apk/app-release.apk#LiveChinese-R2T2-A16.apk \
             --target "$GITHUB_SHA" \
-            --title "Live Chinese R2T2 – Samsung A16 v0.36.0" \
-            --notes "Accuracy recovery: remove cross-chunk KV reuse, fixed two-second context, noise gate and speech gain, 30-second queue, CPU greedy confidence-pass reduction. Models and overlay unchanged. Device latency and accuracy unverified." \
+            --title "Live Chinese R2T2 – Samsung A16 v0.37.0" \
+            --notes "Enable pinned ggml ARM KleidiAI kernels for supported tensor types; retain DotProd and repacking, existing model and overlay. Q3_K is not directly supported by KleidiAI. Device performance and accuracy unverified; speculative decoding not implemented." \
             --prerelease
