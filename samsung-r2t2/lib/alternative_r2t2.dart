@@ -20,6 +20,8 @@ final class BackendConfig extends f.Struct {
 }
 
 /// Owns one alternate engine session. All methods run in the recognition isolate.
+abstract interface class CalibrationCadence { int get calibrationStepMs; }
+
 abstract class CaptionEngine {
   void start();
   String feed(Float32List pcm);

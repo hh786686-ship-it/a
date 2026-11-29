@@ -64,7 +64,7 @@ Future<CalibrationResult> calibrate(CaptionEngine engine,List<CalibrationSample>
       if(first==null&&expected.length>=2&&chars.length>=2&&
           chars[0]==expected[0]&&chars[1]==expected[1]) first=watch.elapsedMilliseconds;
     }
-    final chunk=engine is LlamaR2T2&&engine.asynchronous?6400:12800;
+    final chunk=engine is CalibrationCadence?engine.calibrationStepMs*16:engine is LlamaR2T2&&engine.asynchronous?6400:12800;
     for(var off=0;off<fixture.pcm.length;off+=chunk){
       final end=math.min(off+chunk,fixture.pcm.length);
       final due=(end*1000)~/16000;

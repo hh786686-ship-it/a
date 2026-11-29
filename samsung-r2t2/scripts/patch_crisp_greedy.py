@@ -13,6 +13,8 @@ marker="static ggml_cgraph* qwen3_asr_build_graph_llm_kv("
 assert s.count(marker)==1
 helper=r"""
 static constexpr int lc_vocab_parts=16;
+static thread_local unsigned long lc_vocab_calls=0;
+extern "C" unsigned long lc_qwen3_greedy_calls(){return lc_vocab_calls;}
 static bool lc_can_reduce_vocab(const ggml_tensor*w){
     if(!w||!w->buffer||ggml_backend_buffer_get_type(w->buffer)!=ggml_backend_cpu_buffer_type()||
        !ggml_is_contiguous(w)||w->ne[1]>=16777216)return false;
@@ -73,7 +75,7 @@ edit("qwen3_asr.cpp",'''    ggml_tensor* out = ggml_graph_get_tensor(gf, "logits
                 const int row=int(parts[2*p]);const float value=parts[2*p+1];
                 if(row>=0&&(id<0||value>best)){id=row;best=value;}
             }
-            if(id>=0&&id<vocab){*greedy_id=id;ctx->kv_n_used=n_past+n_tokens;}
+            if(id>=0&&id<vocab){*greedy_id=id;ctx->kv_n_used=n_past+n_tokens;++lc_vocab_calls;}
             return nullptr;
         }
     }

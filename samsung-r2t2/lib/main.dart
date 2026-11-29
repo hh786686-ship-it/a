@@ -101,15 +101,18 @@ void setNativeEnv(String key, String value) {
 }
 
 /// Original recognizer adapter for measured baseline and safe fallback.
-class CrispCaptionEngine implements CaptionEngine {
+class CrispCaptionEngine implements CaptionEngine,CalibrationCadence {
   final CrispasrSession session;
   StreamingSession? _stream;
   String _text='';
-  CrispCaptionEngine(this.session);
+  final int stepMs,lengthMs;
+  @override
+  int get calibrationStepMs=>stepMs;
+  CrispCaptionEngine(this.session,{this.stepMs=800,this.lengthMs=12000});
   @override
   void start(){
     _stream?.close();_text='';
-    _stream=session.openStream(stepMs:800,lengthMs:12000,language:'zh');
+    _stream=session.openStream(stepMs:stepMs,lengthMs:lengthMs,language:'zh');
   }
   @override
   String feed(Float32List pcm){
@@ -139,29 +142,49 @@ Future<({CaptionEngine engine,String description})> chooseValidatedBackend(Map m
     fixtures.add(CalibrationSample(pcm,phrases[i]));
   }
   if(fixtures.length!=phrases.length||fixtures.any((f)=>f.pcm.isEmpty))throw StateError('Offline calibration audio missing');
-  CaptionEngine baselineOpen(){
+  CaptionEngine originalOpen({int step=800,int window=12000,int? nThreads,bool cache=false,bool greedy=false,bool preload=false,bool parallel=false}){
     setNativeEnv('CRISP_AUDIO_WINDOWED_ATTN','1');
     setNativeEnv('LIVECHINESE_ACOUSTIC_CACHE','1');
-    setNativeEnv('LIVECHINESE_PARALLEL_PREFILL','0');
-    setNativeEnv('LIVECHINESE_INCREMENTAL_MEL','0');
-    setNativeEnv('LIVECHINESE_SIMD_MEL','0');
-    setNativeEnv('LIVECHINESE_ACOUSTIC_GRAPH_CACHE','0');
-    setNativeEnv('LIVECHINESE_INCREMENTAL_CONV','0');
+    setNativeEnv('LIVECHINESE_PARALLEL_PREFILL',parallel?'1':'0');
+    setNativeEnv('LIVECHINESE_CRISP_GREEDY',greedy?'1':'0');
+    setNativeEnv('CRISPASR_GGUF_MMAP','1');
+    setNativeEnv('CRISPASR_GGUF_PRELOAD',preload?'1':'0');
+    setNativeEnv('LIVECHINESE_INCREMENTAL_MEL',cache?'1':'0');
+    setNativeEnv('LIVECHINESE_SIMD_MEL',cache?'1':'0');
+    setNativeEnv('LIVECHINESE_ACOUSTIC_GRAPH_CACHE',cache?'1':'0');
+    setNativeEnv('LIVECHINESE_INCREMENTAL_CONV',cache?'1':'0');
     setNativeEnv('LIVECHINESE_ONNX_ENCODER','');
     setNativeEnv('LIVECHINESE_ENCODER_GPU','0');
     setNativeEnv('LIVECHINESE_OUTPUT_GPU','0');
     setNativeEnv('CRISPASR_KV_QUANT',message['compact']==true?'q8_0':'f16');
     setNativeEnv('CRISPASR_KV_ON_CPU','0');
-    final model=CrispasrSession.openWithParams(path,backend:'qwen3',useGpu:false,nThreads:threads,nGpuLayers:0,flashAttn:message['flash']==true,verbosity:1);
+    final model=CrispasrSession.openWithParams(path,backend:'qwen3',useGpu:false,nThreads:nThreads??threads,nGpuLayers:0,flashAttn:message['flash']==true,verbosity:1);
     model.setMaxNewTokens(32);
-    return CrispCaptionEngine(model);
+    return CrispCaptionEngine(model,stepMs:step,lengthMs:window);
   }
+  CaptionEngine baselineOpen()=>originalOpen();
+  bool preloadAllowed=false;
+  try{
+    final match=RegExp(r'MemAvailable:\s+(\d+)').firstMatch(await File('/proc/meminfo').readAsString());
+    preloadAllowed=match!=null&&int.parse(match.group(1)!)*1024>q3Bytes+512*1024*1024;
+  }catch(_){}
   parent.send({'type':'phase','phase':'Measuring original CrispASR baseline'});
   final original=baselineOpen();
   late final CalibrationResult baseline;
   try{baseline=await calibrate(original,fixtures);}finally{original.close();}
   final candidates=<String,CaptionEngine Function()>{
     'CrispASR CPU':baselineOpen,
+    'CrispASR fused greedy':()=>originalOpen(greedy:true),
+    'CrispASR exact audio caches':()=>originalOpen(cache:true),
+    'CrispASR combined':()=>originalOpen(cache:true,greedy:true),
+    'CrispASR combined parallel':()=>originalOpen(cache:true,greedy:true,parallel:true),
+    if(preloadAllowed) 'CrispASR mmap preload':()=>originalOpen(cache:true,greedy:true,preload:true),
+    for(final step in [320,400,600,1000])
+      for(final window in [8000,12000])
+        'CrispASR combined ${step}ms/${window}ms':()=>originalOpen(step:step,window:window,cache:true,greedy:true),
+    for(final n in {2,3,4,6,8}.where((n)=>n!=threads&&n<=Platform.numberOfProcessors))
+      'CrispASR combined $n threads':()=>originalOpen(nThreads:n,cache:true,greedy:true),
+
     for(final config in const <String,int>{
       'llama CPU':0,'llama Vulkan 2 layers':2,'llama Vulkan 4 layers':4,
       'pipeline':1001,'SDOT':1002,'combined adaptive':1007,'packed CPU':1008,
@@ -175,7 +198,7 @@ Future<({CaptionEngine engine,String description})> chooseValidatedBackend(Map m
   };
   // Cache only timings and backend identity from bundled test fixtures,
   // never microphone audio or user transcripts. Recheck the winner on startup.
-  final cache=File('$path.calibration-v48.json');
+  final cache=File('$path.calibration-v48-original.json');
   final modelStat=await File(path).stat();
   final key=jsonEncode([q3Hash,modelStat.size,modelStat.modified.millisecondsSinceEpoch,
     Platform.operatingSystemVersion,threads,message['compact'],message['flash'],
@@ -268,7 +291,7 @@ void recognitionWorker(SendPort parent) async {
         if(alt=='auto-validated'){
           final chosen=await chooseValidatedBackend(message,parent);
           alternative=chosen.engine;
-          parent.send({'type':'ready','kind':1,'nnapi':false,'backend':chosen.description,'fastCadence':chosen.engine is LlamaR2T2&&(chosen.engine as LlamaR2T2).asynchronous});
+          parent.send({'type':'ready','kind':1,'nnapi':false,'backend':chosen.description,'fastCadence':chosen.engine is LlamaR2T2&&(chosen.engine as LlamaR2T2).asynchronous,'stepMs':chosen.engine is CrispCaptionEngine?(chosen.engine as CrispCaptionEngine).stepMs:null});
           continue;
         }
         if (alt.isNotEmpty) {
@@ -279,6 +302,8 @@ void recognitionWorker(SendPort parent) async {
           continue;
         }
         final layers = message['layers'] as int? ?? 0;
+        setNativeEnv('LIVECHINESE_CRISP_GREEDY','0');
+        setNativeEnv('CRISPASR_GGUF_PRELOAD','0');
         nativeEnabled = layers == 0 && (message['onnxPath'] as String? ?? '').isEmpty;
         setNativeEnv('LIVECHINESE_ACOUSTIC_CACHE', nativeEnabled ? '1' : '0');
         setNativeEnv('LIVECHINESE_PARALLEL_PREFILL', '0');
@@ -555,6 +580,7 @@ class _LiveCaptionsState extends State<LiveCaptions> {
   final Queue<Uint8List> _pendingAudio = Queue<Uint8List>();
   int _queuedBytes=0, _queueOffset=0;
   bool _fastCadence=false,_draining=false;
+  int _captureStepMs=800;
   Completer<void>? _drained;
   void _clearAudio(){_pendingAudio.clear();_queuedBytes=0;_queueOffset=0;}
   Uint8List _takeAudio(int count){
@@ -604,7 +630,7 @@ class _LiveCaptionsState extends State<LiveCaptions> {
 
   void _pumpAudio() {
     if (!_listening || _inFlight) return;
-    final threshold=_draining?2:(_fastCadence?12800:25600);
+    final threshold=_draining?2:(_fastCadence?12800:_captureStepMs*32);
     if(_queuedBytes<threshold){
       if(_draining&&!(_drained?.isCompleted??true))_drained!.complete();
       return;
@@ -961,6 +987,7 @@ class _LiveCaptionsState extends State<LiveCaptions> {
           switch (message['type']) {
             case 'ready':
               _fastCadence=message['fastCadence']==true;
+              _captureStepMs=message['stepMs'] as int? ?? 800;
               unawaited(_clearLoadMarker());
               setState(() { _loadingModel = false; _loaded = true; _status = message['kind']==1 ? 'Alternative ${message['backend'] ?? _alternative} ready. Tap Start listening.' : _useOnnx ? (message['nnapi'] == true ? 'NNAPI provider enabled + CPU decoder. Actual hardware placement unverified.' : 'ONNX CPU encoder + GGUF decoder ready.') : (layers > 0 ? '$layers GPU layers requested. Tap Start listening.' : 'CPU mode ready. Tap Start listening.'); });
               break;
