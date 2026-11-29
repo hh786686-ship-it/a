@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstring>
 #include <stdexcept>
+#include <string>
 #include <vector>
 #include <memory>
 #include <cstdint>
@@ -23,9 +24,9 @@ struct Runtime {
  };
  struct Entry {const void* key; size_t bytes; std::unique_ptr<Buffer> buffer;};
  std::vector<Entry> cache; size_t cached=0; static constexpr size_t limit=64*1024*1024;
- std::unique_ptr<Buffer> in,out;
+ std::unique_ptr<Buffer> in,out,staging;
  ~Runtime(){
-  if(device){vkDeviceWaitIdle(device);cache.clear();in.reset();out.reset();
+  if(device){vkDeviceWaitIdle(device);cache.clear();in.reset();out.reset();staging.reset();
    if(fence)vkDestroyFence(device,fence,nullptr);if(cp)vkDestroyCommandPool(device,cp,nullptr);
    if(pool)vkDestroyDescriptorPool(device,pool,nullptr);if(pipeline)vkDestroyPipeline(device,pipeline,nullptr);
    if(pl)vkDestroyPipelineLayout(device,pl,nullptr);if(layout)vkDestroyDescriptorSetLayout(device,layout,nullptr);
@@ -71,12 +72,20 @@ struct Runtime {
   if(!rows||!cols||cols%256||rows>props.limits.maxComputeWorkGroupCount[0]||padded>limit||padded>props.limits.maxStorageBufferRange||size_t(cols)*4>props.limits.maxStorageBufferRange||size_t(rows)*4>props.limits.maxStorageBufferRange)return false;
   auto it=std::find_if(cache.begin(),cache.end(),[&](const Entry&e){return e.key==weights&&e.bytes==bytes;});
   if(it==cache.end()){
-   while(cached+padded>limit&&!cache.empty()){cached-=cache.front().buffer->bytes;cache.erase(cache.begin());}
+   // A sequential transformer scan would thrash an LRU smaller than the model.
+   // Keep the admitted immutable matrices resident; reuse a staging buffer for the rest.
+   if(cached+padded>limit){
+    if(!staging||staging->bytes<padded)staging=alloc(padded);
+    std::memcpy(staging->map,weights,bytes);std::memset(static_cast<char*>(staging->map)+bytes,0,padded-bytes);
+    return dispatch(*staging,padded,x,y,rows,cols,stride);
+   }
    auto b=alloc(padded);std::memcpy(b->map,weights,bytes);std::memset(static_cast<char*>(b->map)+bytes,0,padded-bytes);cached+=padded;
    cache.push_back({weights,bytes,std::move(b)});it=cache.end()-1;
   }
   // Frequently reused matrices stay mapped; no per-token weight upload on hits.
-  std::rotate(it,it+1,cache.end());auto& w=*cache.back().buffer;
+  return dispatch(*it->buffer,padded,x,y,rows,cols,stride);
+ }
+ bool dispatch(Buffer&w,size_t padded,const float*x,float*y,uint32_t rows,uint32_t cols,uint32_t stride){
   if(!in||in->bytes<size_t(cols)*4)in=alloc(size_t(cols)*4);
   if(!out||out->bytes<size_t(rows)*4)out=alloc(size_t(rows)*4);
   std::memcpy(in->map,x,size_t(cols)*4);
