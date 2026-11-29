@@ -181,6 +181,8 @@ void recognitionWorker(SendPort parent) async {
         if (speech) {
           // Decode each bounded PCM chunk directly, bypassing native streams.
           parent.send({'type': 'phase', 'run': run, 'phase': 'Direct transcription'});
+          // Bound runaway generations, while retaining a generous budget for one second of Mandarin.
+          session!.setMaxNewTokens(24);
           final segments = session!.transcribe(pcm, language: 'zh');
           parent.send({'type': 'phase', 'run': run, 'phase': 'Formatting result'});
           try {
@@ -342,7 +344,7 @@ class _LiveCaptionsState extends State<LiveCaptions> {
       setState(() {
         _checkingRecovery = false;
         if(diagnosticInterrupted) _status = 'Previous accelerator diagnostic interrupted at: $diagnosticStage. No hardware result confirmed.';
-        if (interrupted) { _gpuLayers = 0; _useOnnx = false; _status = 'Previous experimental load interrupted. CPU selected for safe recovery.'; }
+        if (interrupted) { _gpuLayers = 0; _useOnnx = false; _useNnapi = false; _status = 'Previous experimental load interrupted. CPU selected for safe recovery.'; }
       });
       await _clearLoadMarker();
     });
@@ -351,9 +353,8 @@ class _LiveCaptionsState extends State<LiveCaptions> {
   void _pumpAudio() {
     if (!_listening || _inFlight || _pendingAudio.length < 32000) return;
     final queued = _pendingAudio.takeBytes();
-    // When inference falls behind, amortise prompt/encoder overhead over
-    // contiguous audio rather than repeatedly decoding one-second fragments.
-    final count = math.min(queued.length ~/ 2 * 2, 32000 * 4);
+    // Keep first-result latency bounded; do not inflate the inference window under load.
+    final count = math.min(queued.length ~/ 2 * 2, 32000);
     _inFlight = true;
     _decodeStart = DateTime.now();
     _decodePhase = 'Queued for worker';
@@ -778,12 +779,12 @@ class _LiveCaptionsState extends State<LiveCaptions> {
           setState(() => _micLevel = math.sqrt(sum / (bytes.length ~/ 2)));
         }
         _pendingAudio.add(bytes);
-        if (_pendingAudio.length > 32000 * 30) {
+        if (_pendingAudio.length > 32000 * 6) {
           final queued = _pendingAudio.takeBytes();
-          final excess = queued.length - 32000 * 30;
+          final excess = queued.length - 32000 * 6;
           _skippedBytes += excess;
           _pendingAudio.add(Uint8List.sublistView(queued, excess));
-          if (mounted) setState(() => _status = 'Recognition cannot keep up; 30-second queue exceeded, older audio skipped.');
+          if (mounted) setState(() => _status = 'Recognition cannot keep up; 6-second queue exceeded, older audio skipped.');
         }
         _pumpAudio();
       }, onError: (Object e) { if (mounted) setState(() => _status = 'Microphone stream error: $e'); });
