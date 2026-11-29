@@ -12,6 +12,7 @@ helper=r'''
 #include <cstring>
 #include <vector>
 #include <algorithm>
+#include <cmath>
 
 static bool lc_fusion_enabled() {
     const char* env=std::getenv("LIVECHINESE_Q3_FUSED");
@@ -52,6 +53,27 @@ static void lc_fused_projection(ggml_tensor* dst,int ith,int nth,void*) {
         offset+=rows;
     }
 }
+// Fuse gate/up projections AND SwiGLU into one output operation for
+// original Q3 rows. The non-Q3 fallback retains the native graph operations.
+static void lc_fused_swiglu(ggml_tensor*dst,int ith,int nth,void*){
+    const auto*x=dst->src[0],*g=dst->src[1],*u=dst->src[2];
+    const int k=int(x->ne[0]),m=int(x->ne[1]),n=int(g->ne[1]);
+    const auto* input=static_cast<const float*>(x->data);
+    auto*out=static_cast<float*>(dst->data);
+    static thread_local std::vector<float> gate,up;
+    gate.resize(m);up.resize(m);
+    for(int r=int(int64_t(n)*ith/nth);r<int(int64_t(n)*(ith+1)/nth);r++){
+        const auto* gr=static_cast<const uint8_t*>(g->data)+size_t(r)*g->nb[1];
+        const auto* ur=static_cast<const uint8_t*>(u->data)+size_t(r)*u->nb[1];
+        if(m>=4){lc_q3::panel_dot(gr,input,gate.data(),k,m,1);lc_q3::panel_dot(ur,input,up.data(),k,m,1);}
+        else for(int t=0;t<m;t++){gate[t]=lc_q3::dot(gr,input+size_t(t)*k,k);up[t]=lc_q3::dot(ur,input+size_t(t)*k,k);}
+        for(int t=0;t<m;t++)out[size_t(t)*n+r]=(gate[t]/(1.f+std::exp(-gate[t])))*up[t];
+    }
+}
+static ggml_tensor* lc_join_swiglu(ggml_context*ctx,ggml_tensor*x,ggml_tensor*g,ggml_tensor*u){
+    ggml_tensor*args[]={x,g,u};
+    return ggml_custom_4d(ctx,GGML_TYPE_F32,g->ne[1],x->ne[1],1,1,args,3,lc_fused_swiglu,GGML_N_TASKS_MAX,nullptr);
+}
 static ggml_tensor* lc_join(ggml_context*ctx,ggml_tensor*x,ggml_tensor*a,ggml_tensor*b,ggml_tensor*c=nullptr){
     ggml_tensor*args[]={x,a,b,c};
     return ggml_custom_4d(ctx,GGML_TYPE_F32,a->ne[1]+b->ne[1]+(c?c->ne[1]:0),x->ne[1],1,1,
@@ -91,11 +113,17 @@ s=s.replace(old,"""        const auto& f=model.layers[il];
            hparams.swiglu_clamp_shexp[il]<=1e-6f &&
            lc_weight_ok(f.ffn_up,cur) && lc_weight_ok(f.ffn_gate,cur) &&
            f.ffn_up->ne[1]==f.ffn_gate->ne[1]){
-            auto*joined=lc_join(ctx0,cur,f.ffn_gate,f.ffn_up);
-            auto*g=ggml_view_2d(ctx0,joined,f.ffn_gate->ne[1],n_tokens,joined->nb[1],0);
-            auto*u=ggml_view_2d(ctx0,joined,f.ffn_up->ne[1],n_tokens,joined->nb[1],size_t(f.ffn_gate->ne[1])*4);
-            cur=build_lora_mm(f.ffn_down,ggml_swiglu_split(ctx0,ggml_cont(ctx0,g),ggml_cont(ctx0,u)));
-            cb(joined,"lc_fused_gate_up",il);
+            if(f.ffn_gate->type==GGML_TYPE_Q3_K && f.ffn_up->type==GGML_TYPE_Q3_K){
+                auto*activated=lc_join_swiglu(ctx0,cur,f.ffn_gate,f.ffn_up);
+                cb(activated,"lc_fused_gate_up_swiglu",il);
+                cur=build_lora_mm(f.ffn_down,activated);
+            }else{
+                auto*joined=lc_join(ctx0,cur,f.ffn_gate,f.ffn_up);
+                auto*g=ggml_view_2d(ctx0,joined,f.ffn_gate->ne[1],n_tokens,joined->nb[1],0);
+                auto*u=ggml_view_2d(ctx0,joined,f.ffn_up->ne[1],n_tokens,joined->nb[1],size_t(f.ffn_gate->ne[1])*4);
+                cur=build_lora_mm(f.ffn_down,ggml_swiglu_split(ctx0,ggml_cont(ctx0,g),ggml_cont(ctx0,u)));
+                cb(joined,"lc_fused_gate_up",il);
+            }
         }else{
 """+old+"""
         }""")
