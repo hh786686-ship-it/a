@@ -28,6 +28,7 @@ extern "C" const char* lc_projection_error();
 extern "C" unsigned long lc_projection_calls();
 extern "C" unsigned long lc_projection_packed_calls();
 extern "C" unsigned long lc_projection_runtime_calls();
+extern "C" void lc_projection_set_overlap(int);
 using OpenAudio=void*(*)(const char*,int);
 using EncodeAudio=float*(*)(void*,const float*,int,int*,int*);
 using FreeAudio=void(*)(void*);
@@ -84,10 +85,10 @@ struct Engine {
         if(ctx){if(tuned_pool)llama_detach_threadpool(ctx);llama_free(ctx);}
         if(tuned_pool)ggml_threadpool_free(tuned_pool);
         if(sampler)llama_sampler_free(sampler);
+        if(projection)lc_projection_close();
         if(model)llama_model_free(model);
         if(audio&&free_audio)free_audio(audio);
         if(lib)dlclose(lib);
-        if(projection)lc_projection_close();
     }
     std::vector<llama_token> tokens(const std::string &s){
         int n=llama_tokenize(vocab,s.data(),int(s.size()),nullptr,0,false,true);
@@ -200,6 +201,7 @@ struct Engine {
         last_thermal_check=now;
         thermal_status.store(temperature_status());
         const int status=thermal_status.load();
+        if(projection)lc_projection_set_overlap(status<3&&chosen_threads<=2?1:0);
         int n=applied_threads>0?applied_threads:chosen_threads;
         if(status>=3){cool_checks=0;n=std::max(1,chosen_threads/2);}
         else if(status>=0&&status<=1){if(++cool_checks>=3){n=std::min(chosen_threads,n+1);cool_checks=0;}}

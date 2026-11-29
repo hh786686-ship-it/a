@@ -65,6 +65,24 @@ int main(){
         for(int r=0;r<1024;r++){float ref=lc_q3::dot(w.data()+size_t(r)*440,x,1024);if(!std::isfinite(y[r])||std::fabs(y[r]-ref)>0.003f+0.00003f*std::fabs(ref))return 7;}
         gpu.cache.clear();gpu.cached=0;
     }
+    {
+        // Simulate a full resident cache to exercise the two staging slots
+        // without allocating 64MB in a tiny numerical test.
+        gpu.clear_recorded();gpu.cache.clear();gpu.cached=gpu.limit;
+        std::vector<uint8_t>a(110*64,0x31),b(110*64,0x91),c(110*64,0x62);
+        for(auto*w:{&a,&b,&c})for(size_t i=0;i<w->size();i+=110){(*w)[i+108]=0;(*w)[i+109]=0x24;}
+        std::vector<float>x(256),y(64);
+        for(int repeat=0;repeat<4;repeat++)for(auto*w:{&a,&b,&c}){
+            for(auto&v:x)v=values(gen);
+            if(!gpu.run(w->data(),x.data(),y.data(),64,256,110,1,0,0,true))return 12;
+            for(int r=0;r<64;r++){float ref=lc_q3::dot(w->data()+size_t(r)*110,x.data(),256);if(std::fabs(y[r]-ref)>0.003f+0.00003f*std::fabs(ref))return 13;}
+        }
+        gpu.wait_prefetch();
+        if(!gpu.prefetch_hits||!gpu.prefetch_starts)return 14;
+        gpu.successors.clear();gpu.previous_weight=nullptr;gpu.cached=0;
+        for(auto&st:gpu.stages)st.value={};
+        std::cout<<"Double-buffer weight prefetch hits: "<<gpu.prefetch_hits<<" of "<<gpu.prefetch_starts<<" started\n";
+    }
     std::cout<<"Timeline semaphore submissions: "<<gpu.timeline_value<<" (0 means fence fallback)\n";
     std::cout<<"External host memory imports: input="<<gpu.imported_inputs<<" output="<<gpu.imported_outputs<<" (zero means copied fallback)\n";
     std::cout<<4020*tested<<" GPU projections match CPU reference across "<<tested<<" workgroup sizes\n";

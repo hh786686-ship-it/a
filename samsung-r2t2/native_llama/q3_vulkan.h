@@ -8,6 +8,9 @@
 #include <memory>
 #include <cstdint>
 #include <utility>
+#include <future>
+#include <unordered_map>
+#include <chrono>
 #include "q3_spv.h"
 
 // Single queue, persistent coherent buffers, bounded immutable weight cache.
@@ -37,8 +40,17 @@ struct Runtime {
  struct Entry {const void* key; size_t bytes; std::unique_ptr<Buffer> buffer;};
  std::vector<Entry> cache; size_t cached=0; static constexpr size_t limit=64*1024*1024;
  std::unique_ptr<Buffer> in,out,staging;
+ struct Predicted {const void* key=nullptr;size_t bytes=0;};
+ struct Stage {std::unique_ptr<Buffer> buffer;Predicted value;};
+ Stage stages[2];int next_stage=0;
+ std::unordered_map<const void*,Predicted> successors;
+ const void* previous_weight=nullptr;
+ std::future<void> prefetch;
+ uint64_t prefetch_hits=0,prefetch_starts=0;
+ bool overlap_enabled=true;
  ~Runtime(){
-  if(device){vkDeviceWaitIdle(device);cache.clear();in.reset();out.reset();staging.reset();
+  wait_prefetch();
+  if(device){vkDeviceWaitIdle(device);cache.clear();in.reset();out.reset();staging.reset();for(auto&stage:stages)stage.buffer.reset();
    if(timeline)vkDestroySemaphore(device,timeline,nullptr);if(fence)vkDestroyFence(device,fence,nullptr);if(cp)vkDestroyCommandPool(device,cp,nullptr);
    if(pool)vkDestroyDescriptorPool(device,pool,nullptr);for(auto &p:pipelines)if(p.second)vkDestroyPipeline(device,p.second,nullptr);
    if(pl)vkDestroyPipelineLayout(device,pl,nullptr);if(layout)vkDestroyDescriptorSetLayout(device,layout,nullptr);
@@ -174,15 +186,54 @@ struct Runtime {
   for(const auto &p:pipelines)if(p.first==wg){pipeline=p.second;workgroup=wg;return true;}
   return false;
  }
- bool run(const void* weights,const float* x,float* y,uint32_t rows,uint32_t cols,uint32_t stride,uint32_t tokens=1,size_t x_span=0,size_t y_span=0){
+ void wait_prefetch(){if(prefetch.valid())prefetch.get();}
+ // Only used for immutable model tensors. Caller must close this runtime
+ // before releasing model memory. Training probes never register pointers.
+ void prepare_next(const void* current,int busy_slot){
+  if(!overlap_enabled)return;
+  auto it=successors.find(current);if(it==successors.end())return;
+  auto target=it->second;
+  if(!target.key||target.key==current||!target.bytes)return;
+  const size_t padded=(target.bytes+3)&~size_t(3);
+  if(padded>limit||cached+padded<=limit)return;
+  for(const auto&e:cache)if(e.key==target.key&&e.bytes==target.bytes)return;
+  for(const auto&st:stages)if(st.value.key==target.key&&st.value.bytes==target.bytes)return;
+  int slot=busy_slot>=0?1-busy_slot:next_stage;
+  auto&st=stages[slot];
+  try{
+   if(!st.buffer||st.buffer->bytes<padded){clear_recorded();st.buffer=alloc(padded);}
+   st.value=target;auto*dst=st.buffer->map;
+   prefetch=std::async(std::launch::async,[dst,target,padded]{
+    std::memcpy(dst,target.key,target.bytes);
+    std::memset(static_cast<char*>(dst)+target.bytes,0,padded-target.bytes);
+   });
+   ++prefetch_starts;
+  }catch(...){st.value={};}
+ }
+ bool run(const void* weights,const float* x,float* y,uint32_t rows,uint32_t cols,uint32_t stride,uint32_t tokens=1,size_t x_span=0,size_t y_span=0,bool immutable_model=false){
+  wait_prefetch();
   size_t bytes=size_t(rows)*stride,padded=(bytes+3)&~size_t(3);
   if(!rows||!cols||!tokens||cols%256||rows>props.limits.maxComputeWorkGroupCount[0]||tokens>props.limits.maxComputeWorkGroupCount[1]||padded>limit||padded>props.limits.maxStorageBufferRange||size_t(cols)*tokens*4>props.limits.maxStorageBufferRange||size_t(rows)*tokens*4>props.limits.maxStorageBufferRange)return false;
+  if(immutable_model){if(previous_weight&&successors.size()<4096)successors[previous_weight]={weights,bytes};previous_weight=weights;}
   auto it=std::find_if(cache.begin(),cache.end(),[&](const Entry&e){return e.key==weights&&e.bytes==bytes;});
   if(it==cache.end()){
    // A sequential transformer scan would thrash an LRU smaller than the model.
    // Keep the admitted immutable matrices resident; reuse a staging buffer for the rest.
    if(cached+padded>limit){
-    if(!staging||staging->bytes<padded)staging=alloc(padded);
+    if(immutable_model&&overlap_enabled){
+     int slot=-1;
+     for(int i=0;i<2;i++)if(stages[i].value.key==weights&&stages[i].value.bytes==bytes){slot=i;++prefetch_hits;break;}
+     if(slot<0){
+      slot=next_stage;auto&st=stages[slot];
+      if(!st.buffer||st.buffer->bytes<padded){clear_recorded();st.buffer=alloc(padded);}
+      std::memcpy(st.buffer->map,weights,bytes);std::memset(static_cast<char*>(st.buffer->map)+bytes,0,padded-bytes);
+      st.value={weights,bytes};
+     }
+     next_stage=1-slot;
+     prepare_next(weights,slot);
+     return dispatch(*stages[slot].buffer,padded,x,y,rows,cols,stride,tokens,x_span,y_span);
+    }
+    if(!staging||staging->bytes<padded){clear_recorded();staging=alloc(padded);}
     std::memcpy(staging->map,weights,bytes);std::memset(static_cast<char*>(staging->map)+bytes,0,padded-bytes);
     return dispatch(*staging,padded,x,y,rows,cols,stride,tokens,x_span,y_span);
    }
@@ -190,6 +241,7 @@ struct Runtime {
    cache.push_back({weights,bytes,std::move(b)});it=cache.end()-1;
   }
   // Frequently reused matrices stay mapped; no per-token weight upload on hits.
+  if(immutable_model)prepare_next(weights,-1);
   return dispatch(*it->buffer,padded,x,y,rows,cols,stride,tokens,x_span,y_span);
  }
  void clear_recorded(){

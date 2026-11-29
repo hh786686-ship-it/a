@@ -173,9 +173,12 @@ extern "C" int lc_projection_gpu_run(const ggml_tensor*w,const ggml_tensor*x,ggm
     if(!gpu||x->ne[1]<1||x->ne[1]>16)return 0;
     gpu->select_workgroup(x->ne[1]==1?gpu_single_wg:gpu_batch_wg);
     try{
-        if(gpu->run(w->data,static_cast<const float*>(x->data),static_cast<float*>(y->data),uint32_t(w->ne[1]),uint32_t(w->ne[0]),uint32_t(w->nb[1]),uint32_t(x->ne[1]),lc_host_span(x),lc_host_span(y))){gpu_succeeded.store(true);++calls;++packed_calls;++runtime_calls;return 1;}
+        if(gpu->run(w->data,static_cast<const float*>(x->data),static_cast<float*>(y->data),uint32_t(w->ne[1]),uint32_t(w->ne[0]),uint32_t(w->nb[1]),uint32_t(x->ne[1]),lc_host_span(x),lc_host_span(y),true)){gpu_succeeded.store(true);++calls;++packed_calls;++runtime_calls;return 1;}
     }catch(const std::exception&){gpu.reset();}
     return 0;
+}
+extern "C" void lc_projection_set_overlap(int enabled){
+    if(gpu){gpu->wait_prefetch();gpu->overlap_enabled=enabled!=0;}
 }
 extern "C" void lc_projection_prepare(const ggml_tensor*x){
     shared_quant_valid=false;
