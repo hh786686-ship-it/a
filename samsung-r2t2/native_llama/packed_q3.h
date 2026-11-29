@@ -122,4 +122,51 @@ inline void panel_dot(const uint8_t*row,const float*x,float*y,int k,int m,int st
         }
     }
 }
+ // Lossless in-memory repacking: each original 110-byte block becomes a
+ // cache-line-aligned 128-byte block with its 16 signed scales predecoded.
+ struct alignas(64) RepackedBlock {
+    uint8_t original[110];
+    int8_t scales[16];
+    uint8_t padding[2];
+ };
+ static_assert(sizeof(RepackedBlock)==128,"Q3 block packing");
+ inline void repack(const uint8_t*src,RepackedBlock*dst,int blocks){
+    for(int b=0;b<blocks;b++){
+        for(int i=0;i<110;i++)dst[b].original[i]=src[b*110+i];
+        for(int g=0;g<16;g++)dst[b].scales[g]=int8_t(scale(src+b*110,g));
+        dst[b].padding[0]=dst[b].padding[1]=0;
+    }
+ }
+ inline float repacked_dot(const RepackedBlock*blocks,const float*x,int k){
+    float sum=0;
+    for(int b=0;b<k/256;b++){
+        const auto*row=blocks[b].original;
+        const float d=half(uint16_t(row[108])|(uint16_t(row[109])<<8));
+#if defined(__aarch64__) && defined(__ARM_NEON)
+        float32x4_t acc=vdupq_n_f32(0);
+        for(int g=0;g<16;g++){
+            int i=g*16;
+            auto lo=vandq_u8(vshlq_u8(vld1q_u8(row+32+(i/128)*32+i%32),vdupq_n_s8(-2*((i/32)%4))),vdupq_n_u8(3));
+            auto hi=vandq_u8(vshlq_u8(vld1q_u8(row+i%32),vdupq_n_s8(-(i/32))),vdupq_n_u8(1));
+            auto q=vreinterpretq_s8_u8(vsubq_u8(lo,vshlq_n_u8(veorq_u8(hi,vdupq_n_u8(1)),2)));
+            auto q0=vmovl_s8(vget_low_s8(q)),q1=vmovl_s8(vget_high_s8(q));
+            const float*a=x+size_t(b)*256+i;
+            auto v=vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(q0))),vld1q_f32(a));
+            v=vfmaq_f32(v,vcvtq_f32_s32(vmovl_s16(vget_high_s16(q0))),vld1q_f32(a+4));
+            v=vfmaq_f32(v,vcvtq_f32_s32(vmovl_s16(vget_low_s16(q1))),vld1q_f32(a+8));
+            v=vfmaq_f32(v,vcvtq_f32_s32(vmovl_s16(vget_high_s16(q1))),vld1q_f32(a+12));
+            acc=vfmaq_n_f32(acc,v,d*blocks[b].scales[g]);
+        }
+        sum+=vaddvq_f32(acc);
+#else
+        for(int g=0;g<16;g++){
+            float subtotal=0;
+            for(int j=0;j<16;j++)subtotal+=x[size_t(b)*256+g*16+j]*code(row,g*16+j);
+            sum+=subtotal*(d*blocks[b].scales[g]);
+        }
+#endif
+    }
+    return sum;
+ }
+
 }
