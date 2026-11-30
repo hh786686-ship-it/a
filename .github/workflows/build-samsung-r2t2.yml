@@ -76,6 +76,12 @@ jobs:
           p.write_text(text.replace("android {", 'android {\n    androidResources { noCompress += "gguf" }', 1))
           PY
           printf '\norg.gradle.vfs.watch=false\norg.gradle.parallel=false\n' >> android/gradle.properties
+      - name: Dependencies
+        working-directory: samsung-r2t2
+        run: flutter pub get
+      - name: Unit tests
+        working-directory: samsung-r2t2
+        run: flutter test
       - name: Install and verify Android engine
         working-directory: samsung-r2t2
         run: |
@@ -251,12 +257,6 @@ jobs:
           readelf -d "$dest/libllama_bridge.so"
           cp /tmp/lc-llama/LICENSE android/app/src/main/assets/licenses/llama.cpp-LICENSE
           rm -rf /tmp/lc-llama
-      - name: Dependencies
-        working-directory: samsung-r2t2
-        run: flutter pub get
-      - name: Unit tests
-        working-directory: samsung-r2t2
-        run: flutter test
       - name: Build installable ARM64 APK
         working-directory: samsung-r2t2
         run: |
