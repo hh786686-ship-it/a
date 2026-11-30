@@ -28,6 +28,7 @@ on:
       - 'samsung-r2t2/native_llama/projection_backends.cpp'
       - 'samsung-r2t2/native_llama/packed_q3.h'
       - 'samsung-r2t2/native_llama/q3_vulkan.h'
+      - 'samsung-r2t2/native_llama/nnapi_projection.h'
       - 'samsung-r2t2/native_llama/q3_direct.comp'
       - 'samsung-r2t2/scripts/compile_q3_vulkan.py'
       - 'samsung-r2t2/scripts/patch_llama_projection.py'
