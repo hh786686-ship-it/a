@@ -1,7 +1,7 @@
 #pragma once
 // Public Android NNAPI, explicitly compiled for an accelerator device.
 // Weights are supplied as bounded transient F32 tiles from the original Q3.
-#include <NeuralNetworks.h>
+#include <android/NeuralNetworks.h>
 #include <cstdint>
 #include <map>
 #include <memory>
