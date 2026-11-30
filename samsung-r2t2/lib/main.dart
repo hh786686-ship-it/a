@@ -168,11 +168,12 @@ Future<({CaptionEngine engine,String description})> chooseValidatedBackend(Map m
     fixtures.add(CalibrationSample(pcm,phrases[i]));
   }
   if(fixtures.length!=phrases.length||fixtures.any((f)=>f.pcm.isEmpty))throw StateError('Offline calibration audio missing');
-  CaptionEngine originalOpen({int step=800,int window=12000,int? nThreads,bool cache=false,bool greedy=false,bool preload=false,bool parallel=false}){
+  CaptionEngine originalOpen({int step=800,int window=12000,int? nThreads,bool cache=false,bool greedy=false,bool preload=false,bool parallel=false,int gpuLayers=0,bool encoderGpu=false}){
     setNativeEnv('CRISP_AUDIO_WINDOWED_ATTN','1');
     setNativeEnv('LIVECHINESE_ACOUSTIC_CACHE','1');
     setNativeEnv('LIVECHINESE_PARALLEL_PREFILL',parallel?'1':'0');
     setNativeEnv('LIVECHINESE_CRISP_GREEDY',greedy?'1':'0');
+    setNativeEnv('LIVECHINESE_CRISP_TOKEN_CACHE',cache?'1':'0');
     setNativeEnv('CRISPASR_GGUF_MMAP','1');
     setNativeEnv('CRISPASR_GGUF_PRELOAD',preload?'1':'0');
     setNativeEnv('LIVECHINESE_INCREMENTAL_MEL',cache?'1':'0');
@@ -180,11 +181,12 @@ Future<({CaptionEngine engine,String description})> chooseValidatedBackend(Map m
     setNativeEnv('LIVECHINESE_ACOUSTIC_GRAPH_CACHE',cache?'1':'0');
     setNativeEnv('LIVECHINESE_INCREMENTAL_CONV',cache?'1':'0');
     setNativeEnv('LIVECHINESE_ONNX_ENCODER','');
-    setNativeEnv('LIVECHINESE_ENCODER_GPU','0');
+    setNativeEnv('LIVECHINESE_ENCODER_GPU',encoderGpu?'1':'0');
+    if(gpuLayers>0||encoderGpu)setGpuBackend('vulkan');
     setNativeEnv('LIVECHINESE_OUTPUT_GPU','0');
     setNativeEnv('CRISPASR_KV_QUANT',message['compact']==true?'q8_0':'f16');
     setNativeEnv('CRISPASR_KV_ON_CPU','0');
-    final model=CrispasrSession.openWithParams(path,backend:'qwen3',useGpu:false,nThreads:nThreads??threads,nGpuLayers:0,flashAttn:message['flash']==true,verbosity:1);
+    final model=CrispasrSession.openWithParams(path,backend:'qwen3',useGpu:gpuLayers>0||encoderGpu,nThreads:nThreads??threads,nGpuLayers:gpuLayers,flashAttn:message['flash']==true,verbosity:1);
     model.setMaxNewTokens(32);
     return CrispCaptionEngine(model,stepMs:step,lengthMs:window);
   }
@@ -200,6 +202,9 @@ Future<({CaptionEngine engine,String description})> chooseValidatedBackend(Map m
     'CrispASR exact audio caches':()=>originalOpen(cache:true),
     'CrispASR combined':()=>originalOpen(cache:true,greedy:true),
     'CrispASR combined parallel':()=>originalOpen(cache:true,greedy:true,parallel:true),
+    if(exhaustive) 'CrispASR Vulkan encoder':()=>originalOpen(encoderGpu:true),
+    if(exhaustive) for(final layers in [1,2,4,8])
+      'CrispASR Vulkan $layers layers':()=>originalOpen(gpuLayers:layers),
     if(preloadAllowed) 'CrispASR mmap preload':()=>originalOpen(cache:true,greedy:true,preload:true),
     for(final step in [320,400,600,1000])
       for(final window in [8000,12000])
@@ -231,7 +236,7 @@ Future<({CaptionEngine engine,String description})> chooseValidatedBackend(Map m
   }
   // Cache only timings and backend identity from bundled test fixtures,
   // never microphone audio or user transcripts. Recheck the winner on startup.
-  final cache=File('$path.calibration-v49-${exhaustive?"exhaustive":"quick"}.json');
+  final cache=File('$path.calibration-v50-${exhaustive?"exhaustive":"quick"}.json');
   final modelStat=await File(path).stat();
   final key=jsonEncode([q3Hash,modelStat.size,modelStat.modified.millisecondsSinceEpoch,
     Platform.operatingSystemVersion,threads,message['compact'],message['flash'],
@@ -322,7 +327,7 @@ Future<({CaptionEngine engine,String description})> chooseValidatedBackend(Map m
     };
     return (threads,800,12000,flags);
   }
-  if(exhaustive&&winner.startsWith('CrispASR')){
+  if(exhaustive&&winner.startsWith('CrispASR')&&!winner.contains('Vulkan')){
     for(var round=0;round<2;round++){
       final before=winner;
       final (n,step,window,flags)=decodeOriginal(winner);
@@ -404,6 +409,7 @@ void recognitionWorker(SendPort parent) async {
         }
         final layers = message['layers'] as int? ?? 0;
         setNativeEnv('LIVECHINESE_CRISP_GREEDY','0');
+        setNativeEnv('LIVECHINESE_CRISP_TOKEN_CACHE','0');
         setNativeEnv('CRISPASR_GGUF_PRELOAD','0');
         nativeEnabled = layers == 0 && (message['onnxPath'] as String? ?? '').isEmpty;
         setNativeEnv('LIVECHINESE_ACOUSTIC_CACHE', nativeEnabled ? '1' : '0');

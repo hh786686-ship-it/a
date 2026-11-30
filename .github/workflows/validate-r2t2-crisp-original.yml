@@ -10,6 +10,8 @@ on:
     branches: [build-r2t2-samsung-a16-20261124]
     paths:
       - 'samsung-r2t2/scripts/patch_crisp_greedy.py'
+      - 'samsung-r2t2/scripts/patch_crisp_profile.py'
+      - 'samsung-r2t2/scripts/benchmark_crisp_recorded.py'
       - 'samsung-r2t2/scripts/tune_qwen3.py'
       - 'samsung-r2t2/native_llama/test_crisp_greedy.cpp'
       - '.github/workflows/validate-r2t2-crisp-original.yml'
@@ -28,6 +30,12 @@ jobs:
           git clone --depth 1 --branch v0.8.55 --recurse-submodules --shallow-submodules https://github.com/CrispStrobe/CrispASR.git /tmp/crisp
           python3 samsung-r2t2/scripts/tune_qwen3.py /tmp/crisp
           python3 samsung-r2t2/scripts/patch_crisp_greedy.py /tmp/crisp
+          python3 samsung-r2t2/scripts/patch_crisp_profile.py /tmp/crisp
+          python3 samsung-r2t2/scripts/patch_incremental_mel.py /tmp/crisp
+          python3 samsung-r2t2/scripts/patch_acoustic_graph_cache.py /tmp/crisp
+          python3 samsung-r2t2/scripts/patch_incremental_conv.py /tmp/crisp
+          python3 samsung-r2t2/scripts/patch_fft_twiddles.py /tmp/crisp
+          python3 samsung-r2t2/scripts/patch_simd_mel.py /tmp/crisp
           cp samsung-r2t2/native_llama/test_crisp_greedy.cpp /tmp/crisp/lc_greedy_test.cpp
           printf '\nadd_executable(lc_greedy_test lc_greedy_test.cpp)\ntarget_link_libraries(lc_greedy_test PRIVATE qwen3_asr)\n' >> /tmp/crisp/CMakeLists.txt
           curl -fL --retry 3 https://github.com/hh786686-ship-it/a/releases/download/samsung-r2t2-a16-v0.24.0/confucius4-r2t2-q3_k.gguf -o /tmp/original.gguf
@@ -42,6 +50,10 @@ jobs:
           cmake --build /tmp/crisp/build --target lc_greedy_test -j 2
           exe=$(find /tmp/crisp/build -name lc_greedy_test -type f -perm -u+x | head -1)
           "$exe" /tmp/original.gguf /tmp/one.pcm /tmp/two.pcm | tee /tmp/standard.txt
+      - name: Recorded Mandarin parity and stage profiling
+        run: |
+          exe=$(find /tmp/crisp/build -name lc_greedy_test -type f -perm -u+x | head -1)
+          python3 samsung-r2t2/scripts/benchmark_crisp_recorded.py --model /tmp/original.gguf --probe "$exe"
       - name: Profile and recompile full original recognition pipeline
         if: ${{ github.event_name == 'push' || inputs.pgo == true }}
         run: |

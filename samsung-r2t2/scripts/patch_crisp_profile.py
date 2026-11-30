@@ -47,3 +47,39 @@ extern "C" __attribute__((visibility("default"))) double livechinese_stream_prof
     return 0;
 }
 static int crispasr_stream_publish(crispasr_stream* w, const std::string& text) {''')
+
+# Cache exact decoded token rows within one model context. Do not touch
+# repacked, GPU or opaque buffers. No change to GGUF data or quantization.
+edit("qwen3_asr.cpp","    int kv_n_used = 0;","    int kv_n_used = 0;\n    std::unordered_map<int32_t,std::vector<float>> lc_token_rows;")
+p=root/"qwen3_asr.cpp"
+s=p.read_text()
+s='#include <unordered_map>\n'+s
+p.write_text(s)
+edit("qwen3_asr.cpp","    // Fast path: single-token lookup avoids graph build + sched overhead.",'''    const char* lc_cache_opt=std::getenv("LIVECHINESE_CRISP_TOKEN_CACHE");
+    const auto* lc_w=ctx->model.llm.token_embd_w;
+    if(lc_cache_opt&&*lc_cache_opt=='1'&&!ctx->params.use_gpu&&lc_w&&lc_w->buffer&&
+       ggml_backend_buffer_get_type(lc_w->buffer)==ggml_backend_cpu_buffer_type()&&
+       ggml_is_contiguous(lc_w)&&lc_w->ne[0]==d){
+        const auto* tr=ggml_get_type_traits(lc_w->type);
+        if(lc_w->type==GGML_TYPE_F32||(tr&&tr->to_float)){
+            for(int i=0;i<n_tokens;i++)if(input_ids[i]<0||input_ids[i]>=lc_w->ne[1])return nullptr;
+            auto*out=static_cast<float*>(std::malloc(size_t(n_tokens)*d*sizeof(float)));
+            if(!out)return nullptr;
+            for(int i=0;i<n_tokens;i++){
+                const int id=input_ids[i];
+                auto it=ctx->lc_token_rows.find(id);
+                if(it!=ctx->lc_token_rows.end()){
+                    std::memcpy(out+size_t(i)*d,it->second.data(),size_t(d)*sizeof(float));
+                    continue;
+                }
+                const auto*row=static_cast<const char*>(lc_w->data)+size_t(id)*lc_w->nb[1];
+                float* dst=out+size_t(i)*d;
+                if(lc_w->type==GGML_TYPE_F32)std::memcpy(dst,row,size_t(d)*sizeof(float));
+                else tr->to_float(row,dst,d);
+                // At most 256 rows, roughly 1–2 MiB on this model.
+                if(ctx->lc_token_rows.size()<256)ctx->lc_token_rows.emplace(id,std::vector<float>(dst,dst+d));
+            }
+            return out;
+        }
+    }
+    // Fast path: single-token lookup avoids graph build + sched overhead.''')
