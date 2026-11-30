@@ -244,7 +244,7 @@ jobs:
           cp "$bridge" "$dest/"
           cp "$mnn_lib" "$dest/libMNN.so"
           test -s "$dest/libMNN.so"
-          cp /tmp/lc-mnn/LICENSE android/app/src/main/assets/licenses/MNN-LICENSE
+          cp /tmp/lc-mnn/LICENSE.txt android/app/src/main/assets/licenses/MNN-LICENSE
           rm -rf /tmp/lc-mnn /tmp/lc-kernel-venv
           "$sdk/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" --strip-debug "$dest/libllama_bridge.so"
           readelf --dyn-syms --wide "$dest/libllama_bridge.so" | grep -w lc_llama_open
