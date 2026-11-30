@@ -105,6 +105,23 @@ void setNativeEnv(String key, String value) {
   finally { calloc.free(k); calloc.free(v); }
 }
 
+/// Read actual original engine counters on the same isolate as native inference.
+class CrispProfile {
+  static double Function(int)? _read;
+  static List<double>? snapshot(){
+    try{
+      _read??=ffi.DynamicLibrary.open('libcrispasr.so').lookupFunction<ffi.Double Function(ffi.Int32),double Function(int)>('livechinese_stream_profile');
+      return List<double>.generate(14,(i)=>_read!(i));
+    }catch(_){return null;}
+  }
+  static String report(List<double>? before,List<double>? after){
+    if(before==null||after==null)return 'Original native profiling unavailable';
+    final d=List<double>.generate(14,(i)=>math.max(0.0,after[i]-before[i]));
+    if(d[5]==0)return 'No new native model call in this audio chunk';
+    return 'Mel ${d[0].round()}ms · encoder ${d[1].round()}ms · prefill ${d[2].round()}ms · generation ${d[3].round()}ms · ${d[4].round()} tokens / ${d[5].round()} calls · KV reused ${d[7].round()} / new ${d[8].round()} · graph setup ${d[9].round()}ms / compute ${d[10].round()}ms · fused greedy ${d[13].round()}';
+  }
+}
+
 /// Original recognizer adapter for measured baseline and safe fallback.
 class CrispCaptionEngine implements CaptionEngine,CalibrationCadence {
   final CrispasrSession session;
@@ -457,6 +474,7 @@ void recognitionWorker(SendPort parent) async {
         for (final sample in pcm) { peak = math.max(peak, sample.abs()); }
         final speech = mean >= math.max(0.000004, noiseFloor * 4) || (peak >= 0.025 && mean >= 0.000001);
         if (!speech) noiseFloor = noiseFloor * 0.9 + mean * 0.1;
+        final beforeProfile=(alternative is CrispCaptionEngine||nativeStream!=null)?CrispProfile.snapshot():null;
         if (alternative != null) {
           if (streamSamples == 0 && !speech) {
             parent.send({'type':'processed','run':run,'bytes':data.length,'ms':watch.elapsedMilliseconds,'speech':false});
@@ -464,10 +482,14 @@ void recognitionWorker(SendPort parent) async {
           }
           if (streamSamples == 0) streamGain = math.min(8.0, math.min(0.06 / math.sqrt(math.max(mean, 1e-10)), 0.95 / math.max(peak, 0.000001)));
           if (streamGain > 1.0) for (var i=0;i<n;i++) { pcm[i] = (pcm[i]*streamGain).clamp(-1.0,1.0).toDouble(); }
+          parent.send({'type':'phase','run':run,'phase':'Native inference'});
           streamText=alternative!.feed(pcm); streamSamples+=n;
           if(alternative is LlamaR2T2) parent.send({'type':'timing','run':run,'text':(alternative as LlamaR2T2).timing()});
           if (streamSamples >= 128000 || (!speech && streamSamples >= 16000)) {
             committedText+=alternative!.finish(); alternative!.start(); streamSamples=0; streamText='';
+          }
+          if(alternative is CrispCaptionEngine){
+            parent.send({'type':'timing','run':run,'text':CrispProfile.report(beforeProfile,CrispProfile.snapshot())});
           }
           parent.send({'type':'cumulativeCaption','run':run,'text':committedText+streamText});
         } else if (nativeStream != null) {
@@ -478,6 +500,7 @@ void recognitionWorker(SendPort parent) async {
           }
           if (streamSamples == 0) streamGain = math.min(8.0, math.min(0.06 / math.sqrt(math.max(mean, 1e-10)), 0.95 / math.max(peak, 0.000001)));
           if (streamGain > 1.0) for (var i=0;i<n;i++) { pcm[i] = (pcm[i]*streamGain).clamp(-1.0,1.0).toDouble(); }
+          parent.send({'type':'phase','run':run,'phase':'Original native inference'});
           final update = nativeStream!.feed(pcm);
           streamSamples += n;
           if (update != null) streamText = update.text;
@@ -490,10 +513,7 @@ void recognitionWorker(SendPort parent) async {
             streamSamples = 0; streamText = '';
           }
           parent.send({'type':'cumulativeCaption','run':run,'text':committedText + streamText});
-          try {
-            final timing = ffi.DynamicLibrary.open('libcrispasr.so').lookupFunction<ffi.Double Function(ffi.Int32), double Function(int)>('livechinese_stream_timing_ms');
-            parent.send({'type':'timing','run':run,'text':'Encoder ${timing(0).round()}ms · prefill ${timing(1).round()}ms · generation ${timing(2).round()}ms'});
-          } catch (_) {}
+          parent.send({'type':'timing','run':run,'text':CrispProfile.report(beforeProfile,CrispProfile.snapshot())});
         } else if (speech) {
           // Normalize quiet speech without amplifying rejected silence.
           final gain = math.min(8.0, math.min(0.06 / math.sqrt(mean), 0.95 / math.max(peak, 0.000001)));
