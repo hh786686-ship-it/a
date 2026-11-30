@@ -51,11 +51,17 @@ final class CalibrationResult {
 /// Replay fixture chunks at an 800 ms microphone cadence, including actual
 /// native compute and polling delay. This measures synthetic fixture latency,
 /// not arbitrary live-speech latency.
-Future<CalibrationResult> calibrate(CaptionEngine engine,List<CalibrationSample> fixtures) async {
+Future<CalibrationResult> calibrate(CaptionEngine engine,List<CalibrationSample> fixtures,{bool Function()? withinBudget,void Function(int,int)? onFixture}) async {
+  if(fixtures.isEmpty)throw ArgumentError('No calibration fixtures');
+  void checkBudget(){if(withinBudget!=null&&!withinBudget())throw StateError('Calibration time budget reached');}
   final transcripts=<String>[];
   var firstSum=0, finalSum=0;
-  for(final fixture in fixtures){
+  for(var index=0;index<fixtures.length;index++){
+    checkBudget();
+    onFixture?.call(index+1,fixtures.length);
+    final fixture=fixtures[index];
     engine.start();
+    checkBudget();
     final expected=chineseCharacters(fixture.expected);
     final watch=Stopwatch()..start();
     int? first;
@@ -66,15 +72,21 @@ Future<CalibrationResult> calibrate(CaptionEngine engine,List<CalibrationSample>
     }
     final int chunk=engine is CalibrationCadence?(engine as CalibrationCadence).calibrationStepMs*16:engine is LlamaR2T2&&engine.asynchronous?6400:12800;
     for(var off=0;off<fixture.pcm.length;off+=chunk){
+      checkBudget();
       final end=math.min(off+chunk,fixture.pcm.length);
       final due=(end*1000)~/16000;
       while(watch.elapsedMilliseconds<due){
         await Future<void>.delayed(Duration(milliseconds:math.min(50,due-watch.elapsedMilliseconds)));
+        checkBudget();
         if(engine is LlamaR2T2&&off>0)observe(engine.poll());
       }
+      checkBudget();
       observe(engine.feed(Float32List.sublistView(fixture.pcm,off,end)));
+      checkBudget();
     }
+    checkBudget();
     final text=engine.finish();
+    checkBudget();
     observe(text);
     final elapsed=watch.elapsedMilliseconds;
     transcripts.add(text);

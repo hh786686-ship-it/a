@@ -177,10 +177,6 @@ Future<({CaptionEngine engine,String description})> chooseValidatedBackend(Map m
     final match=RegExp(r'MemAvailable:\s+(\d+)').firstMatch(await File('/proc/meminfo').readAsString());
     preloadAllowed=match!=null&&int.parse(match.group(1)!)*1024>q3Bytes+512*1024*1024;
   }catch(_){}
-  parent.send({'type':'phase','phase':'Measuring original CrispASR baseline'});
-  final original=baselineOpen();
-  late final CalibrationResult baseline;
-  try{baseline=await calibrate(original,fixtures);}finally{original.close();}
   final candidates=<String,CaptionEngine Function()>{
     'CrispASR CPU':baselineOpen,
     'CrispASR fused greedy':()=>originalOpen(greedy:true),
@@ -218,12 +214,38 @@ Future<({CaptionEngine engine,String description})> chooseValidatedBackend(Map m
   }
   // Cache only timings and backend identity from bundled test fixtures,
   // never microphone audio or user transcripts. Recheck the winner on startup.
-  final cache=File('$path.calibration-v48-original.json');
+  final cache=File('$path.calibration-v49-${exhaustive?"exhaustive":"quick"}.json');
   final modelStat=await File(path).stat();
   final key=jsonEncode([q3Hash,modelStat.size,modelStat.modified.millisecondsSinceEpoch,
     Platform.operatingSystemVersion,threads,message['compact'],message['flash'],
     message['alternativePath'],for(final f in raw)sha256.convert(f).toString()]);
+  if(!exhaustive){
+    try{
+      final saved=jsonDecode(await cache.readAsString()) as Map;
+      final name=saved['winner'] as String;
+      final age=DateTime.now().millisecondsSinceEpoch-(saved['time'] as int);
+      if(saved['key']==key&&age>=0&&age<Duration(days:7).inMilliseconds&&
+          (name=='CrispASR CPU'||name=='CrispASR combined')){
+        parent.send({'type':'phase','phase':'Loading previously selected $name'});
+        return (engine:candidates[name]!(),description:'$name · saved quick calibration');
+      }
+    }catch(_){}
+  }
+  Future<CalibrationResult> measure(CaptionEngine engine,String label)=>calibrate(engine,fixtures,withinBudget:budgetAvailable,onFixture:(i,n){
+    parent.send({'type':'phase','phase':'$label · audio $i/$n'});
+  });
+  late final CalibrationResult baseline;
   try{
+    parent.send({'type':'phase','phase':'Loading original CrispASR baseline'});
+    final original=baselineOpen();
+    try{baseline=await measure(original,'Measuring original CrispASR baseline');}finally{original.close();}
+  }catch(e){
+    parent.send({'type':'phase','phase':'Calibration incomplete; loading original CPU model'});
+    parent.send({'type':'timing','text':'Baseline calibration incomplete: $e'});
+    return (engine:baselineOpen(),description:'CrispASR CPU · calibration incomplete');
+  }
+  try{
+    if(!exhaustive)throw StateError('Quick cache handled above');
     final saved=jsonDecode(await cache.readAsString()) as Map;
     final name=saved['winner'] as String;
     final time=saved['time'] as int;
@@ -234,7 +256,7 @@ Future<({CaptionEngine engine,String description})> chooseValidatedBackend(Map m
       try{
         parent.send({'type':'phase','phase':'Rechecking cached backend $name'});
         trial=candidates[name]!();
-        final measured=await calibrate(trial,fixtures);
+        final measured=await measure(trial,'Rechecking $name');
         if(passesAccuracy(fixtures,baseline.transcripts,measured.transcripts)&&
             measured.firstCaptionMs<=baseline.firstCaptionMs&&measured.score<baseline.score){
           final ready=trial;trial=null;
@@ -249,7 +271,7 @@ Future<({CaptionEngine engine,String description})> chooseValidatedBackend(Map m
     CaptionEngine? trial;
     try {
       trial=entry.value();
-      final measured=await calibrate(trial,fixtures);
+      final measured=await measure(trial,'Calibrating ${entry.key}');
       final valid=passesAccuracy(fixtures,baseline.transcripts,measured.transcripts);
       if(valid&&measured.firstCaptionMs<=baseline.firstCaptionMs&&measured.score<best.score){
         winner=entry.key;best=measured;
@@ -301,9 +323,7 @@ Future<({CaptionEngine engine,String description})> chooseValidatedBackend(Map m
   }
   try {
     final ready=candidates[winner]!();
-    if(exhaustive||winner!='CrispASR CPU'){
-      try{await cache.writeAsString(jsonEncode({'key':key,'winner':winner,'time':DateTime.now().millisecondsSinceEpoch}),flush:true);}catch(_){}
-    }
+    try{await cache.writeAsString(jsonEncode({'key':key,'winner':winner,'time':DateTime.now().millisecondsSinceEpoch}),flush:true);}catch(_){}
     return (engine:ready,description:'$winner · ${exhaustive?"exhaustive":"quick"} calibration · fixture first ${best.firstCaptionMs}ms · final delay ${best.finalDelayMs}ms');
   }catch(_){return (engine:baselineOpen(),description:'CrispASR CPU fallback');}
 }
@@ -1226,7 +1246,7 @@ class _LiveCaptionsState extends State<LiveCaptions> {
         if (_loadingModel) ...[
           const LinearProgressIndicator(),
           Text(_nativeTiming,style:const TextStyle(color:Colors.white70,fontSize:12)),
-          const Text('Calibration waits for each native operation. If it does not respond, force-stop the app; your verified model remains saved.',style:TextStyle(color:Colors.white70,fontSize:12)),
+          const Text('Quick calibration checks its time budget between native operations. If loading stops responding, force-stop the app; your verified model remains saved.',style:TextStyle(color:Colors.white70,fontSize:12)),
         ],
         if (_listening) ...[
           LinearProgressIndicator(value: (_micLevel * 8).clamp(0.0, 1.0).toDouble()),
