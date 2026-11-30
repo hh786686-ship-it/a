@@ -13,11 +13,11 @@ s='#include <chrono>\nstatic thread_local double lc_decoder_stats[7]={};\nextern
 p.write_text(s)
 edit("qwen3_asr.cpp","    auto* lg = qwen3_asr_run_llm_kv(ctx, embeds + (size_t)keep * dim, n - keep, keep, nt, nv);","    lc_decoder_stats[0]+=keep;lc_decoder_stats[1]+=n-keep;\n    auto* lg = qwen3_asr_run_llm_kv(ctx, embeds + (size_t)keep * dim, n - keep, keep, nt, nv);")
 edit("qwen3_asr.cpp","    ggml_cgraph* gf = qwen3_asr_build_graph_llm_kv(ctx, n_past, n_tokens,true,false,greedy_id!=nullptr);","    const auto lc_graph_start=std::chrono::steady_clock::now();\n    ggml_cgraph* gf = qwen3_asr_build_graph_llm_kv(ctx, n_past, n_tokens,true,false,greedy_id!=nullptr);")
-edit("qwen3_asr.cpp",'''    core_quant_bcast::audit(gf, "qwen3-asr");
+edit("qwen3_asr.cpp",r'''    core_quant_bcast::audit(gf, "qwen3-asr");
     if (ggml_backend_sched_graph_compute(ctx->sched, gf) != GGML_STATUS_SUCCESS) {
         fprintf(stderr, "qwen3_asr: llm_kv graph compute failed\n");
         return nullptr;
-    }''','''    core_quant_bcast::audit(gf, "qwen3-asr");
+    }''',r'''    core_quant_bcast::audit(gf, "qwen3-asr");
     const auto lc_compute_start=std::chrono::steady_clock::now();
     lc_decoder_stats[2]+=std::chrono::duration<double,std::milli>(lc_compute_start-lc_graph_start).count();
     if (ggml_backend_sched_graph_compute(ctx->sched, gf) != GGML_STATUS_SUCCESS) {
