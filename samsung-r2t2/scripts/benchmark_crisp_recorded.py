@@ -37,7 +37,7 @@ def main():
             with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as f:f.write("\n"+json.dumps(summary)+"\n")
         if cer>.25:raise SystemExit("Recorded-speech absolute accuracy gate failed; do not promote optimized candidate")
         if a.stream_probe:
-            # Same 800ms/2s queued cadence and final flush as Android.
+            # Configured 800ms / 2s or 4s queued chunks and final flush.
             subset=clips[::2];truth=refs[::2];baseline=None
             for mode in ("base","packed","coalesced"):
                 proc=subprocess.run([a.stream_probe,a.model,mode,*subset],text=True,stdout=subprocess.PIPE,stderr=None,timeout=900)
@@ -46,11 +46,15 @@ def main():
                 if proc.returncode or len(hyp)!=len(truth):
                     if mode=="base":raise RuntimeError("Actual C ABI baseline streaming failed")
                     print(json.dumps({"stream_mode":mode,"eligible":False,"reason":"native failure or incomplete output"}));continue
+                profile=[line.split() for line in proc.stdout.splitlines() if line.startswith('STREAM_PROFILE ')]
+                if len(profile)!=len(subset) or any(len(row)!=7 or int(row[2])!=i or int(row[3])!=os.path.getsize(subset[i])//4 for i,row in enumerate(profile)):
+                    raise RuntimeError('Missing or invalid streaming PCM delivery metrics')
+                active=mode=='base' or any(float(row[6])>0 for row in profile)
                 errors=[edit_distance(r,h) for r,h in zip(truth,hyp)]
                 if baseline is None:baseline=errors
                 rates=[e/max(1,len(r)) for e,r in zip(errors,truth)]
                 valid=all(e<=b and rate<=.25 for e,b,rate in zip(errors,baseline,rates))
-                info={"stream_mode":mode,"eligible":valid,"per_clip_cer":rates,"scope":"ARM64 actual C ABI queued PCM; not phone latency"}
+                info={"stream_mode":mode,"eligible":valid and active,"packed_active":active,"per_clip_elapsed_ms":[float(row[4]) for row in profile],"per_clip_cer":rates,"scope":"ARM64 actual C ABI queued PCM; not phone latency"}
                 print(json.dumps(info),flush=True)
                 if os.getenv("GITHUB_STEP_SUMMARY"):
                     with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as f:f.write("\n"+json.dumps(info)+"\n")

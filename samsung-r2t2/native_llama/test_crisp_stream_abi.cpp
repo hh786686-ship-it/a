@@ -39,11 +39,11 @@ int main(int argc,char**argv){
         char text[32768]={};double t0=0,t1=0;int64_t counter=0;
         const double before=livechinese_stream_profile(14),calls=livechinese_stream_profile(5);
         const auto start=std::chrono::steady_clock::now();
-        // First microphone chunk, then two-second queued chunks. All samples
+        // First microphone chunk, then configured two- or four-second queued chunks. All samples
         // are delivered in order; no dropping even if processing falls behind.
         size_t off=0;
         while(off<pcm.size()){
-            const size_t n=std::min(pcm.size()-off,size_t(off?32000:12800));
+            const size_t n=std::min(pcm.size()-off,size_t(off?(mode=="coalesced"?64000:32000):12800));
             if(crispasr_stream_feed(stream.get(),pcm.data()+off,int(n))<0)return 7;
             off+=n;
             if(crispasr_stream_get_text(stream.get(),text,sizeof(text),&t0,&t1,&counter)<0)return 7;

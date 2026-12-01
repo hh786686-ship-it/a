@@ -8,7 +8,7 @@ on:
         type: boolean
         default: false
   push:
-    branches: [build-r2t2-samsung-a16-20261124]
+    branches: [build-r2t2-samsung-a16-20261124, r2t2-v054-regression-audit]
     paths:
       - 'samsung-r2t2/scripts/patch_crisp_greedy.py'
       - 'samsung-r2t2/scripts/patch_crisp_profile.py'

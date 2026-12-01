@@ -41,22 +41,35 @@ bool passesAccuracy(List<CalibrationSample> fixtures,List<String> baseline,List<
   return true;
 }
 
+/// Per-fixture timing prevents averages from concealing regressions.
+final class CalibrationTiming {
+  final int first, last, compute, backlog, maxCall;
+  const CalibrationTiming(this.first,this.last,this.compute,this.backlog,this.maxCall);
+  List<int> toWire()=>[first,last,compute,backlog,maxCall];
+  factory CalibrationTiming.fromWire(List<dynamic> v){
+    if(v.length!=5||v.any((x)=>x is! int||x<0))throw FormatException('Invalid fixture timing');
+    return CalibrationTiming(v[0] as int,v[1] as int,v[2] as int,v[3] as int,v[4] as int);
+  }
+  bool noRegression(CalibrationTiming other)=>first<=other.first&&last<=other.last&&compute<=other.compute&&backlog<=other.backlog&&maxCall<=other.maxCall;
+}
 final class CalibrationResult {
   final List<String> transcripts;
   final int firstCaptionMs, finalDelayMs;
   final int computeMs, peakBacklogMs;
-  const CalibrationResult(this.transcripts,this.firstCaptionMs,this.finalDelayMs,{this.computeMs=0,this.peakBacklogMs=0});
+  final List<CalibrationTiming> timings;
+  const CalibrationResult(this.transcripts,this.firstCaptionMs,this.finalDelayMs,{this.computeMs=0,this.peakBacklogMs=0,this.timings=const []});
   int get score => firstCaptionMs+finalDelayMs+peakBacklogMs;
-  bool improvesOn(CalibrationResult other)=>score<other.score&&firstCaptionMs<=other.firstCaptionMs&&finalDelayMs<=other.finalDelayMs&&computeMs<=other.computeMs;
+  bool improvesOn(CalibrationResult other)=>score<other.score&&firstCaptionMs<=other.firstCaptionMs&&finalDelayMs<=other.finalDelayMs&&computeMs<=other.computeMs&&peakBacklogMs<=other.peakBacklogMs&&timings.length==other.timings.length&&List.generate(timings.length,(i)=>timings[i].noRegression(other.timings[i])).every((v)=>v);
 }
 
 /// Replay fixture chunks at an 800 ms microphone cadence, including actual
 /// native compute and polling delay. This measures synthetic fixture latency,
 /// not arbitrary live-speech latency.
-Future<CalibrationResult> calibrate(CaptionEngine engine,List<CalibrationSample> fixtures,{bool Function()? withinBudget,void Function(int,int)? onFixture,bool liveReplay=false}) async {
-  if(fixtures.isEmpty)throw ArgumentError('No calibration fixtures');
+Future<CalibrationResult> calibrate(CaptionEngine engine,List<CalibrationSample> fixtures,{bool Function()? withinBudget,void Function(int,int)? onFixture,bool liveReplay=false,int maxBatchSamples=32000}) async {
+  if(fixtures.isEmpty||maxBatchSamples<1)throw ArgumentError('Invalid calibration fixtures or batch limit');
   void checkBudget(){if(withinBudget!=null&&!withinBudget())throw StateError('Calibration time budget reached');}
   final transcripts=<String>[];
+  final timings=<CalibrationTiming>[];
   var firstSum=0, finalSum=0, computeSum=0, peakBacklog=0;
   for(var index=0;index<fixtures.length;index++){
     checkBudget();
@@ -67,6 +80,7 @@ Future<CalibrationResult> calibrate(CaptionEngine engine,List<CalibrationSample>
     final expected=chineseCharacters(fixture.expected);
     final watch=Stopwatch()..start();
     int? first;
+    var clipCompute=0,clipBacklog=0,maxCall=0;
     void observe(String text) {
       final chars=chineseCharacters(text);
       if(first==null&&expected.length>=2&&chars.length>=2&&
@@ -82,28 +96,37 @@ Future<CalibrationResult> calibrate(CaptionEngine engine,List<CalibrationSample>
         checkBudget();
         if(engine is LlamaR2T2&&off>0)observe(engine.poll());
       }
-      // Identical to the live two-second queue cap. Slow native calls create
+      // Same configured queue cap as live. Slow native calls create
       // a real backlog: never replay tiny sequential chunks unrealistically.
       final available=math.min(fixture.pcm.length,math.max(next,watch.elapsedMilliseconds*16));
-      peakBacklog=math.max(peakBacklog,(available-off)*1000~/16000);
-      final end=liveReplay?math.min(available,off+32000):next;
+      clipBacklog=math.max(clipBacklog,(available-off)*1000~/16000);
+      final end=liveReplay?math.min(available,off+maxBatchSamples):next;
       checkBudget();
       final work=Stopwatch()..start();
       observe(engine.feed(Float32List.sublistView(fixture.pcm,off,end)));
-      computeSum+=work.elapsedMilliseconds;
+      final took=work.elapsedMilliseconds;
+      clipCompute+=took;
+      maxCall=math.max(maxCall,took);
       off=end;
+      final arrived=math.min(fixture.pcm.length,watch.elapsedMilliseconds*16);
+      clipBacklog=math.max(clipBacklog,math.max(0,arrived-off)*1000~/16000);
       checkBudget();
     }
     checkBudget();
     final flushWatch=Stopwatch()..start();
     final text=engine.finish();
-    computeSum+=flushWatch.elapsedMilliseconds;
+    clipCompute+=flushWatch.elapsedMilliseconds;
+    maxCall=math.max(maxCall,flushWatch.elapsedMilliseconds);
     checkBudget();
     observe(text);
     final elapsed=watch.elapsedMilliseconds;
     transcripts.add(text);
+    final last=math.max(0,elapsed-(fixture.pcm.length*1000)~/16000);
     firstSum+=first??elapsed;
-    finalSum+=math.max(0,elapsed-(fixture.pcm.length*1000)~/16000);
+    finalSum+=last;
+    computeSum+=clipCompute;
+    peakBacklog=math.max(peakBacklog,clipBacklog);
+    timings.add(CalibrationTiming(first??elapsed,last,clipCompute,clipBacklog,maxCall));
   }
-  return CalibrationResult(transcripts,firstSum~/fixtures.length,finalSum~/fixtures.length,computeMs:computeSum,peakBacklogMs:peakBacklog);
+  return CalibrationResult(transcripts,firstSum~/fixtures.length,finalSum~/fixtures.length,computeMs:computeSum,peakBacklogMs:peakBacklog,timings:timings);
 }

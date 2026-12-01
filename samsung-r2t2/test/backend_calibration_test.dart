@@ -41,6 +41,15 @@ void main() {
     expect(c.improvesOn(a),isFalse);
     expect(d.improvesOn(a),isTrue);
   });
+  test('rejects a single slow fixture even if averages improve',(){
+    const baseline=CalibrationResult(['你好','你好'],100,100,computeMs:200,peakBacklogMs:100,timings:[CalibrationTiming(100,100,100,100,100),CalibrationTiming(100,100,100,100,100)]);
+    const candidate=CalibrationResult(['你好','你好'],80,80,computeMs:160,peakBacklogMs:100,timings:[CalibrationTiming(40,40,40,50,40),CalibrationTiming(120,120,120,100,120)]);
+    const faster=CalibrationResult(['你好','你好'],80,80,computeMs:160,peakBacklogMs:80,timings:[CalibrationTiming(80,80,80,80,80),CalibrationTiming(80,80,80,80,80)]);
+    expect(candidate.improvesOn(baseline),isFalse);
+    expect(faster.improvesOn(baseline),isTrue);
+    expect(const CalibrationResult(['你好','你好'],80,80,computeMs:160,peakBacklogMs:101).improvesOn(baseline),isFalse);
+    expect(CalibrationTiming.fromWire(faster.timings.first.toWire()).toWire(),[80,80,80,80,80]);
+  });
   test('expired calibration never starts inference',() async {
     final engine=FakeCalibrationEngine();
     await expectLater(calibrate(engine,[CalibrationSample(Float32List(1),'你好')],withinBudget:()=>false),throwsStateError);

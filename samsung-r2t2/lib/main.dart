@@ -273,11 +273,22 @@ List<CalibrationSample> calibrationFixtures(Map message){
   final raw=(message['calibration'] as List).cast<Uint8List>();
   final refs=(message['calibrationReferences'] as List).cast<String>();
   if(raw.isEmpty||raw.length!=refs.length)throw StateError('Invalid calibration fixtures');
-  return List.generate(raw.length,(i){
+  final fixtures=List.generate(raw.length,(i){
     final b=ByteData.sublistView(raw[i]);final pcm=Float32List(b.lengthInBytes~/2);
     for(var j=0;j<pcm.length;j++)pcm[j]=b.getInt16(j*2,Endian.little)/32768.0;
     return CalibrationSample(pcm,refs[i]);
   });
+  // Sustained recorded stream through multiple native segment resets.
+  if(fixtures.length>=2){
+    final sequence=[...fixtures,...fixtures];
+    const gap=3200;
+    final length=sequence.fold<int>(0,(n,f)=>n+f.pcm.length+gap)-gap;
+    final joined=Float32List(length);
+    var pos=0;
+    for(final f in sequence){joined.setRange(pos,pos+f.pcm.length,f.pcm);pos+=f.pcm.length+gap;}
+    fixtures.add(CalibrationSample(joined,sequence.map((f)=>f.expected).join()));
+  }
+  return fixtures;
 }
 
 @pragma('vm:entry-point')
@@ -305,9 +316,10 @@ Future<void> calibrationEntrypoint() async {
     final fixtures=calibrationFixtures(request);
     final engine=openOriginalConfig(request,request['config'] as Map);
     try{
-      final measured=await calibrate(engine,fixtures,liveReplay:true);
+      final config=request['config'] as Map;
+      final measured=await calibrate(engine,fixtures,liveReplay:true,maxBatchSamples:config['coalesce']==true?64000:32000);
       final counts=engine.counts;
-      await channel.invokeMethod('complete',jsonEncode({'transcripts':measured.transcripts,'first':measured.firstCaptionMs,'final':measured.finalDelayMs,'compute':measured.computeMs,'backlog':measured.peakBacklogMs,'counts':counts}));
+      await channel.invokeMethod('complete',jsonEncode({'transcripts':measured.transcripts,'first':measured.firstCaptionMs,'final':measured.finalDelayMs,'compute':measured.computeMs,'backlog':measured.peakBacklogMs,'timings':measured.timings.map((t)=>t.toWire()).toList(),'counts':counts}));
     }finally{engine.close();}
   }catch(e){await channel.invokeMethod('complete',jsonEncode({'error':e.toString()}));}
 }
@@ -322,13 +334,15 @@ Future<Map<String,dynamic>> selectIsolatedConfig(Map<String,dynamic> message,voi
   final path=message['path'] as String;
   final stat=await File(path).stat();
   final key=jsonEncode([q3Hash,stat.size,stat.modified.millisecondsSinceEpoch,Platform.operatingSystemVersion,threads,message['compact'],message['flash'],message['calibrationReferences'],for(final b in (message['calibration'] as List).cast<Uint8List>())sha256.convert(b).toString()]);
-  final file=File('$path.calibration-v53-${exhaustive?"exhaustive":"quick"}.json');
-  final journal=File('$path.calibration-v53-trial.json');
+  final file=File('$path.calibration-v54-${exhaustive?"exhaustive":"quick"}.json');
+  final journal=File('$path.calibration-v54-trial.json');
   final blocked=<String>{};
   try{final prev=jsonDecode(await journal.readAsString()) as Map;if(prev['key']==key)blocked.addAll((prev['blocked'] as List).cast<String>());}catch(_){}
   final candidates=<Map<String,dynamic>>[
     {'name':'CPU baseline'},
-    {'name':'CPU F16 KV','kv':'f16'},
+    if(message['compact']==true) {'name':'CPU F16 KV','kv':'f16'} else {'name':'CPU Q8 KV','kv':'q8'},
+    {'name':'Packed Q3 alone','kv':'f16','batched':true},
+    {'name':'Exact audio caching','cache':true},
     {'name':'CPU F16 native GQA/pruned FFN','kv':'f16','gqa':true,'prune':true},
     {'name':'Packed Q3 + native GQA','kv':'f16','gqa':true,'prune':true,'batched':true,'wide':true},
     {'name':'Packed Q3 + backlog combining','kv':'f16','gqa':true,'prune':true,'batched':true,'wide':true,'coalesce':true,'segment':6000},
@@ -366,7 +380,7 @@ Future<Map<String,dynamic>> selectIsolatedConfig(Map<String,dynamic> message,voi
   CalibrationResult? baseline,best;
   Map<String,dynamic> winner=candidates.first;
   final report=<Map<String,dynamic>>[];
-  final reportFile=File('$path.calibration-v53-report.json');
+  final reportFile=File('$path.calibration-v54-report.json');
   for(var i=0;i<candidates.length;i++){
     final config=candidates[i],name=config['name'] as String;
     if(blocked.contains(name)&&i!=0){report.add({'name':name,'status':'previous crash/timeout'});continue;}
@@ -383,7 +397,8 @@ Future<Map<String,dynamic>> selectIsolatedConfig(Map<String,dynamic> message,voi
       final response=await channel.invokeMethod<String>('calibrationTrial',jsonEncode({...wire,'config':config}));
       final data=jsonDecode(response!) as Map;
       if(data['error']!=null)throw StateError(data['error'] as String);
-      final measured=CalibrationResult((data['transcripts'] as List).cast<String>(),data['first'] as int,data['final'] as int,computeMs:data['compute'] as int,peakBacklogMs:data['backlog'] as int);
+      final measured=CalibrationResult((data['transcripts'] as List).cast<String>(),data['first'] as int,data['final'] as int,computeMs:data['compute'] as int,peakBacklogMs:data['backlog'] as int,timings:(data['timings'] as List).map((v)=>CalibrationTiming.fromWire(v as List)).toList());
+      if(measured.timings.length!=fixtures.length||measured.transcripts.length!=fixtures.length)throw StateError('Incomplete per-fixture measurements');
       final counts=(data['counts'] as List).cast<num>();
       blocked.remove(name);
       if(i==0){baseline=measured;best=measured;}
@@ -391,7 +406,7 @@ Future<Map<String,dynamic>> selectIsolatedConfig(Map<String,dynamic> message,voi
       final active=(config['batched']!=true||counts[14]>0)&&(config['greedy']!=true||counts[13]>0)&&(config['encoderBatch']!=true||counts[15]>0)&&(config['prune']!=true||counts[16]>0)&&(config['gqa']!=true||counts[17]>0);
       final faster=best!=null&&baseline!=null&&measured.score<best.score&&measured.improvesOn(baseline);
       if(i!=0&&valid&&active&&faster){winner=config;best=measured;}
-      report.add({'name':name,'accuracy':valid,'active':active,'first':measured.firstCaptionMs,'final':measured.finalDelayMs,'batched':counts[14],'greedy':counts[13],'encoderQ3':counts[15],'prune':counts[16],'gqa':counts[17],'compute':measured.computeMs,'backlog':measured.peakBacklogMs,'cer':List.generate(fixtures.length,(i)=>chineseErrors(fixtures[i].expected,measured.transcripts[i])/math.max(1,chineseCharacters(fixtures[i].expected).length))});
+      report.add({'name':name,'accuracy':valid,'active':active,'first':measured.firstCaptionMs,'final':measured.finalDelayMs,'batched':counts[14],'greedy':counts[13],'encoderQ3':counts[15],'prune':counts[16],'gqa':counts[17],'compute':measured.computeMs,'backlog':measured.peakBacklogMs,'timings':measured.timings.map((t)=>t.toWire()).toList(),'accepted':i==0?valid:valid&&active&&faster,'cer':List.generate(fixtures.length,(i)=>chineseErrors(fixtures[i].expected,measured.transcripts[i])/math.max(1,chineseCharacters(fixtures[i].expected).length))});
       progress('$name: accuracy ${valid?"pass":"fail"}, activation ${active?"pass":"fail"}, first ${measured.firstCaptionMs}ms, final ${measured.finalDelayMs}ms');
     }catch(e){
       report.add({'name':name,'status':'crash/timeout/error','detail':e.toString()});
@@ -403,8 +418,10 @@ Future<Map<String,dynamic>> selectIsolatedConfig(Map<String,dynamic> message,voi
     }
   }
   await reportFile.writeAsString(jsonEncode({'winner':winner,'allTrialsReported':report.length==candidates.length,'trials':report}),flush:true);
-  progress(winner==candidates.first?'No faster accuracy-validated candidate selected; using measured CPU baseline':'Selected ${winner['name']} after accuracy, activation and latency checks');
-  if(baseline!=null&&report.length==candidates.length&&!report.any((r)=>r['status']=='deferred: severe thermal state'))await file.writeAsString(jsonEncode({'key':key,'config':winner,'time':DateTime.now().millisecondsSinceEpoch}),flush:true);
+  if(baseline==null)throw StateError('CPU baseline failed; no validated configuration. See calibration report.');
+  final winnerValid=passesAccuracy(fixtures,baseline.transcripts,best!.transcripts);
+  progress(!winnerValid?'No accuracy-validated configuration; CPU baseline is unverified':winner==candidates.first?'No faster accuracy-validated candidate selected; using measured CPU baseline':'Selected ${winner['name']} after accuracy, activation and latency checks');
+  if(winnerValid&&report.length==candidates.length&&!report.any((r)=>r['status']=='deferred: severe thermal state'))await file.writeAsString(jsonEncode({'key':key,'config':winner,'time':DateTime.now().millisecondsSinceEpoch}),flush:true);
   return winner;
 }
 
@@ -494,7 +511,7 @@ void recognitionWorker(SendPort parent) async {
           liveConfig=config;callsWithoutActivation=0;
           final chosen=openOriginalConfig(message,config);
           alternative=chosen;
-          parent.send({'type':'ready','kind':1,'nnapi':false,'backend':'CrispASR ${config['name']} · isolated calibration','fastCadence':false,'stepMs':chosen.calibrationStepMs});
+          parent.send({'type':'ready','kind':1,'nnapi':false,'backend':'CrispASR ${config['name']} · isolated calibration','fastCadence':false,'stepMs':chosen.calibrationStepMs,'maxBatchBytes':config['coalesce']==true?128000:64000});
           continue;
         }
         if (alt.isNotEmpty) {
@@ -820,7 +837,7 @@ class _LiveCaptionsState extends State<LiveCaptions> {
   final Queue<Uint8List> _pendingAudio = Queue<Uint8List>();
   int _queuedBytes=0, _queueOffset=0;
   bool _fastCadence=false,_draining=false;
-  int _captureStepMs=800;
+  int _captureStepMs=800,_maxBatchBytes=64000;
   Completer<void>? _drained;
   void _clearAudio(){_pendingAudio.clear();_queuedBytes=0;_queueOffset=0;}
   Uint8List _takeAudio(int count){
@@ -879,7 +896,7 @@ class _LiveCaptionsState extends State<LiveCaptions> {
       return;
     }
     // Send ordered chunks and leave the remainder in the queue without copying it.
-    final count=math.min(_queuedBytes~/2*2,_fastCadence?25600:64000);
+    final count=math.min(_queuedBytes~/2*2,_fastCadence?25600:_maxBatchBytes);
     final pcm=_takeAudio(count);
     _inFlight=true;
     _decodeStart=DateTime.now();
@@ -1248,6 +1265,7 @@ class _LiveCaptionsState extends State<LiveCaptions> {
             case 'ready':
               _fastCadence=message['fastCadence']==true;
               _captureStepMs=message['stepMs'] as int? ?? 800;
+              _maxBatchBytes=message['maxBatchBytes'] as int? ?? 64000;
               _activeBackend=(message['backend'] as String?)??(message['kind']==1?_alternative:layers>0?'CrispASR GPU $layers layers':'CrispASR CPU');
               unawaited(_clearLoadMarker());
               setState(() { _loadingModel = false; _loaded = true; _status = message['kind']==1 ? 'Alternative ${message['backend'] ?? _alternative} ready. Tap Start listening.' : _useOnnx ? (message['nnapi'] == true ? 'NNAPI provider enabled + CPU decoder. Actual hardware placement unverified.' : 'ONNX CPU encoder + GGUF decoder ready.') : (layers > 0 ? '$layers GPU layers requested. Tap Start listening.' : 'CPU mode ready. Tap Start listening.'); });
@@ -1451,7 +1469,7 @@ class _LiveCaptionsState extends State<LiveCaptions> {
           ElevatedButton(onPressed: _toggleMic,
             child: Text(_listening ? 'Stop listening' : '3. Start listening')),
           TextButton(onPressed: () async {
-            try{final model=await _modelPath();final f=File('${model.path}.calibration-v53-report.json');
+            try{final model=await _modelPath();final f=File('${model.path}.calibration-v54-report.json');
               final report=await f.exists()?await f.readAsString():'No completed calibration report';
               await Clipboard.setData(ClipboardData(text:'Active: $_activeBackend · thermal $_thermal\n$_nativeTiming\nLast decode: ${_decodeMs}ms · queued: ${_queuedBytes/32000}s\n$report'));
               if(mounted)setState(()=>_status='Performance report copied');
