@@ -70,6 +70,12 @@ int main(int argc,char**argv){
         setenv("LIVECHINESE_ACOUSTIC_CACHE","0",1);
         const auto enc_before=lc_audio_q3_calls();
         auto wide=run(true);
+        setenv("LIVECHINESE_LAST_FFN","1",1);
+        setenv("LIVECHINESE_NATIVE_GQA","1",1);
+        const double prune_before=lc_qwen3_decoder_stat(8),gqa_before=lc_qwen3_decoder_stat(9);
+        auto pruned=run(true);
+        unsetenv("LIVECHINESE_LAST_FFN");unsetenv("LIVECHINESE_NATIVE_GQA");
+        if(pruned!=ordinary||lc_qwen3_decoder_stat(8)<=prune_before||lc_qwen3_decoder_stat(9)<=gqa_before)return 8;
         std::cout<<"Encoder batched Q3 nodes executed: "<<lc_audio_q3_calls()-enc_before<<"\n";
         unsetenv("LIVECHINESE_Q3_PREFILL_TILE8");
         unsetenv("LIVECHINESE_Q3_ENCODER_BATCH");

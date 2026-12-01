@@ -22,7 +22,7 @@ inline thread_local bool enabled=false;
 inline thread_local unsigned planned=0,executed=0;
 inline thread_local bool wide=false;
 inline thread_local bool audio=false;
-inline std::atomic<unsigned long> audio_calls{0};
+inline std::atomic<unsigned long> audio_calls{0}, decoder_calls{0};
 inline bool supported(){
 #if defined(__aarch64__) && defined(__linux__) && defined(HWCAP_ASIMDDP)
     return (getauxval(AT_HWCAP)&HWCAP_ASIMDDP)!=0;
@@ -90,14 +90,14 @@ inline void compute(ggml_tensor* dst,int ith,int nth,void*user){
             for(int j=0;j<count;j++)reinterpret_cast<float*>(static_cast<char*>(dst->data)+(t+j)*dst->nb[1])[r]=vals[j];
         }
     }
-    if(ith==0&&(flags&2))audio_calls.fetch_add(1,std::memory_order_relaxed);
+    if(ith==0){if(flags&2)audio_calls.fetch_add(1,std::memory_order_relaxed);else decoder_calls.fetch_add(1,std::memory_order_relaxed);}
 }
 #endif
 inline ggml_tensor* mul(ggml_context* c,ggml_tensor*w,ggml_tensor*x){
 #if defined(__aarch64__) && defined(__linux__)
     if(enabled&&w&&x&&w->type==GGML_TYPE_Q3_K&&x->type==GGML_TYPE_F32&&
-       w->buffer&&ggml_backend_buffer_get_type(w->buffer)==ggml_backend_cpu_buffer_type()&&
-       ggml_is_contiguous(w)&&ggml_is_contiguous(x)&&w->ne[0]==x->ne[0]&&w->ne[0]%256==0&&
+       w->buffer&&w->data&&ggml_backend_buft_is_host(ggml_backend_buffer_get_type(w->buffer))&&
+       ggml_is_contiguous(w)&&x->nb[0]==sizeof(float)&&x->nb[1]>=size_t(x->ne[0])*sizeof(float)&&w->ne[0]==x->ne[0]&&w->ne[0]%256==0&&
        w->ne[2]==1&&w->ne[3]==1&&x->ne[2]==1&&x->ne[3]==1&&x->ne[1]>=4&&x->ne[1]<=256&&
        ggml_get_type_traits_cpu(GGML_TYPE_Q8_K)->from_float){
         ggml_tensor*args[]={w,x};++planned;

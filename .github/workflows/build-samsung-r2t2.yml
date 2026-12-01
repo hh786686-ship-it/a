@@ -15,6 +15,7 @@ on:
       - 'samsung-r2t2/scripts/patch_crisp_greedy.py'
       - 'samsung-r2t2/scripts/patch_crisp_profile.py'
       - 'samsung-r2t2/scripts/patch_crisp_prefill.py'
+      - 'samsung-r2t2/scripts/patch_crisp_stream_efficiency.py'
       - 'samsung-r2t2/native_llama/crisp_q3_prefill.h'
       - 'samsung-r2t2/scripts/patch_audiocpp_q3.py'
       - 'samsung-r2t2/scripts/patch_llama_direct_q3.py'
@@ -123,6 +124,7 @@ jobs:
           mkdir -p /tmp/crispasr-vulkan/crisp_audio/src/core
           cp native_llama/crisp_q3_prefill.h /tmp/crispasr-vulkan/crisp_audio/src/core/lc_q3_prefill.h
           python3 scripts/patch_crisp_prefill.py /tmp/crispasr-vulkan
+          python3 scripts/patch_crisp_stream_efficiency.py /tmp/crispasr-vulkan
           python3 scripts/export_crisp_audio.py /tmp/crispasr-vulkan
           python3 scripts/patch_incremental_mel.py /tmp/crispasr-vulkan
           python3 scripts/patch_acoustic_graph_cache.py /tmp/crispasr-vulkan
