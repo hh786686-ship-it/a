@@ -157,7 +157,7 @@ class CrispCaptionEngine implements CaptionEngine,CalibrationCadence {
   String _text='';
   final counts=List<double>.filled(19,0);
   final _hint=MobilePerformanceHint();
-  void _collect(List<double>? before){final after=CrispProfile.snapshot();if(before==null||after==null)return;for(var i=0;i<18;i++)counts[i]+=math.max(0.0,after[i]-before[i]);}
+  void _collect(List<double>? before){final after=CrispProfile.snapshot();if(before==null||after==null)return;for(var i=0;i<counts.length;i++)counts[i]+=math.max(0.0,after[i]-before[i]);}
   final int stepMs,lengthMs;
   @override
   int get calibrationStepMs=>stepMs;
