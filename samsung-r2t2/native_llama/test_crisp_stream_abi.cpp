@@ -7,6 +7,7 @@
 #include <iostream>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 // Exact pinned v0.8.55 public ABI layout; session header forward declares it.
 struct crispasr_open_params_v1 {int abi_version,n_threads,use_gpu,verbosity,flash_attn,n_gpu_layers,reserved[6];};
@@ -14,8 +15,13 @@ extern "C" double livechinese_stream_profile(int);
 int main(int argc,char**argv){
     if(argc<4)return 2;
     const std::string mode=argv[2];
-    if(mode!="base"&&mode!="packed"&&mode!="coalesced"&&mode!="adaptive"&&mode!="blockreuse")return 2;
-    const bool opt=mode!="base";
+    if(mode!="base"&&mode!="packed"&&mode!="coalesced"&&mode!="adaptive"&&mode!="blockreuse"&&mode!="paced-base"&&mode!="paced-adaptive"&&mode!="preview320-4"&&mode!="preview480-8"&&mode!="preview640-8")return 2;
+    const bool paced=mode=="paced-base"||mode=="paced-adaptive"||mode.find("preview")==0;
+    const bool opt=mode!="base"&&mode!="paced-base";
+    const bool preview=mode.find("preview")==0;
+    const int step=preview?std::stoi(mode.substr(7,3)):800;
+    const int cap=preview?std::stoi(mode.substr(11)):0;
+    setenv("LIVECHINESE_PREVIEW_TOKENS",std::to_string(cap).c_str(),1);
     setenv("CRISP_AUDIO_WINDOWED_ATTN","1",1);
     setenv("LIVECHINESE_ACOUSTIC_CACHE","1",1);
     setenv("CRISPASR_GGUF_MMAP","1",1);
@@ -26,7 +32,7 @@ int main(int argc,char**argv){
     for(auto key:{"LIVECHINESE_Q3_BATCH_PREFILL","LIVECHINESE_Q3_PREFILL_TILE8","LIVECHINESE_LAST_FFN","LIVECHINESE_NATIVE_GQA"})setenv(key,opt?"1":"0",1);
     setenv("LIVECHINESE_COALESCE_BACKLOG",(mode=="coalesced"||mode=="blockreuse")?"1":"0",1);
     setenv("LIVECHINESE_Q3_REUSE_BLOCK",mode=="blockreuse"?"1":"0",1);
-    setenv("LIVECHINESE_ADAPTIVE_CADENCE",mode=="adaptive"?"1":"0",1);
+    setenv("LIVECHINESE_ADAPTIVE_CADENCE",(mode=="adaptive"||mode=="paced-adaptive"||preview)?"1":"0",1);
     crispasr_open_params_v1 p{};p.abi_version=2;p.n_threads=4;p.use_gpu=0;p.n_gpu_layers=0;
     std::unique_ptr<crispasr_session,decltype(&crispasr_session_close)> session(
         crispasr_session_open_with_params(argv[1],"qwen3",&p),crispasr_session_close);
@@ -39,22 +45,34 @@ int main(int argc,char**argv){
         std::vector<float> pcm(size_t(bytes)/4);f.seekg(0);
         if(!f.read(reinterpret_cast<char*>(pcm.data()),bytes))return 5;
         std::unique_ptr<crispasr_stream,decltype(&crispasr_stream_close)> stream(
-            crispasr_session_stream_open(session.get(),4,800,12000,0,"zh",0),crispasr_stream_close);
+            crispasr_session_stream_open(session.get(),4,step,12000,0,"zh",0),crispasr_stream_close);
         if(!stream)return 6;
         char text[32768]={};double t0=0,t1=0;int64_t counter=0;
         const double before=livechinese_stream_profile(14),calls=livechinese_stream_profile(5),block=livechinese_stream_profile(18);
         const auto start=std::chrono::steady_clock::now();
         // First microphone chunk, then configured two- or four-second queued chunks. All samples
         // are delivered in order; no dropping even if processing falls behind.
-        size_t off=0;
+        size_t off=0;double compute=0;int64_t previous=-1;
+        auto elapsed=[&](){return std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();};
         while(off<pcm.size()){
-            const size_t n=std::min(pcm.size()-off,size_t(off?((mode=="coalesced"||mode=="adaptive"||mode=="blockreuse")?64000:32000):12800));
+            size_t n=std::min(pcm.size()-off,size_t(off?((mode=="coalesced"||mode=="adaptive"||mode=="blockreuse")?64000:32000):12800));
+            if(paced){
+                const size_t next=std::min(pcm.size(),off+size_t(step*16));
+                std::this_thread::sleep_until(start+std::chrono::microseconds(next*1000000/16000));
+                const size_t available=std::min(pcm.size(),std::max(next,size_t(elapsed()*16)));
+                n=std::min(available-off,size_t(mode=="paced-base"?32000:64000));
+            }
+            const double call_start=elapsed();
             if(crispasr_stream_feed(stream.get(),pcm.data()+off,int(n))<0)return 7;
-            off+=n;
+            off+=n;compute+=elapsed()-call_start;
             if(crispasr_stream_get_text(stream.get(),text,sizeof(text),&t0,&t1,&counter)<0)return 7;
+            if(paced&&counter!=previous&&text[0]){previous=counter;std::cout<<"CAPTION "<<i-3<<" "<<elapsed()<<" "<<text<<"\n";}
         }
+        const double flush_start=elapsed();
         if(crispasr_stream_flush(stream.get())<0)return 8;
+        compute+=elapsed()-flush_start;
         if(crispasr_stream_get_text(stream.get(),text,sizeof(text),&t0,&t1,&counter)<=0)return 9;
+        if(paced){std::cout<<"CAPTION "<<i-3<<" "<<elapsed()<<" "<<text<<"\n";std::cout<<"PACED_COMPUTE "<<i-3<<" "<<compute<<"\n";}
         std::cout<<"STREAM "<<text<<"\n";
         std::cout<<"STREAM_PROFILE "<<mode<<" "<<i-3<<" "<<off<<" "
           <<std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count()<<" "
