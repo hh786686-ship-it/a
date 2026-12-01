@@ -38,8 +38,8 @@ def main():
         if cer>.25:raise SystemExit("Recorded-speech absolute accuracy gate failed; do not promote optimized candidate")
         if a.stream_probe:
             # Configured 800ms / 2s or 4s queued chunks and final flush.
-            subset=clips[::2];truth=refs[::2];baseline=None
-            for mode in ("base","packed","coalesced"):
+            subset=clips[::2];truth=refs[::2];baseline=None;baseline_ms=None
+            for mode in ("base","packed","coalesced","adaptive"):
                 proc=subprocess.run([a.stream_probe,a.model,mode,*subset],text=True,stdout=subprocess.PIPE,stderr=None,timeout=900)
                 print(proc.stdout,flush=True)
                 hyp=[normalize(line[7:]) for line in proc.stdout.splitlines() if line.startswith("STREAM ")]
@@ -51,10 +51,11 @@ def main():
                     raise RuntimeError('Missing or invalid streaming PCM delivery metrics')
                 active=mode=='base' or any(float(row[6])>0 for row in profile)
                 errors=[edit_distance(r,h) for r,h in zip(truth,hyp)]
-                if baseline is None:baseline=errors
+                elapsed=[float(row[4]) for row in profile]
+                if baseline is None:baseline=errors;baseline_ms=elapsed
                 rates=[e/max(1,len(r)) for e,r in zip(errors,truth)]
                 valid=all(e<=b and rate<=.25 for e,b,rate in zip(errors,baseline,rates))
-                info={"stream_mode":mode,"eligible":valid and active,"packed_active":active,"per_clip_elapsed_ms":[float(row[4]) for row in profile],"per_clip_cer":rates,"scope":"ARM64 actual C ABI queued PCM; not phone latency"}
+                info={"stream_mode":mode,"eligible":valid and active,"packed_active":active,"per_clip_elapsed_ms":elapsed,"compute_no_regression":all(x<=y for x,y in zip(elapsed,baseline_ms)),"speedup_vs_base":sum(baseline_ms)/max(1,sum(elapsed)),"per_clip_cer":rates,"scope":"ARM64 actual C ABI queued PCM; not phone latency"}
                 print(json.dumps(info),flush=True)
                 if os.getenv("GITHUB_STEP_SUMMARY"):
                     with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as f:f.write("\n"+json.dumps(info)+"\n")

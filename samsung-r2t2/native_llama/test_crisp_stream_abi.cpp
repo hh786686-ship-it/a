@@ -14,7 +14,7 @@ extern "C" double livechinese_stream_profile(int);
 int main(int argc,char**argv){
     if(argc<4)return 2;
     const std::string mode=argv[2];
-    if(mode!="base"&&mode!="packed"&&mode!="coalesced")return 2;
+    if(mode!="base"&&mode!="packed"&&mode!="coalesced"&&mode!="adaptive")return 2;
     const bool opt=mode!="base";
     setenv("CRISP_AUDIO_WINDOWED_ATTN","1",1);
     setenv("LIVECHINESE_ACOUSTIC_CACHE","1",1);
@@ -25,6 +25,7 @@ int main(int argc,char**argv){
     setenv("LIVECHINESE_CRISP_TOKEN_CACHE",opt?"1":"0",1);
     for(auto key:{"LIVECHINESE_Q3_BATCH_PREFILL","LIVECHINESE_Q3_PREFILL_TILE8","LIVECHINESE_LAST_FFN","LIVECHINESE_NATIVE_GQA"})setenv(key,opt?"1":"0",1);
     setenv("LIVECHINESE_COALESCE_BACKLOG",mode=="coalesced"?"1":"0",1);
+    setenv("LIVECHINESE_ADAPTIVE_CADENCE",mode=="adaptive"?"1":"0",1);
     crispasr_open_params_v1 p{};p.abi_version=2;p.n_threads=4;p.use_gpu=0;p.n_gpu_layers=0;
     std::unique_ptr<crispasr_session,decltype(&crispasr_session_close)> session(
         crispasr_session_open_with_params(argv[1],"qwen3",&p),crispasr_session_close);
@@ -46,7 +47,7 @@ int main(int argc,char**argv){
         // are delivered in order; no dropping even if processing falls behind.
         size_t off=0;
         while(off<pcm.size()){
-            const size_t n=std::min(pcm.size()-off,size_t(off?(mode=="coalesced"?64000:32000):12800));
+            const size_t n=std::min(pcm.size()-off,size_t(off?((mode=="coalesced"||mode=="adaptive")?64000:32000):12800));
             if(crispasr_stream_feed(stream.get(),pcm.data()+off,int(n))<0)return 7;
             off+=n;
             if(crispasr_stream_get_text(stream.get(),text,sizeof(text),&t0,&t1,&counter)<0)return 7;
