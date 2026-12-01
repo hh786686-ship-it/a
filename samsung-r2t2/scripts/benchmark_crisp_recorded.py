@@ -4,7 +4,7 @@ import argparse, pathlib, tempfile, subprocess, tarfile, wave, json, re, os
 from benchmark_q3_transcript import normalize,edit_distance
 from benchmark_natural_mandarin import download
 def main():
-    p=argparse.ArgumentParser();p.add_argument("--model",required=True);p.add_argument("--probe",required=True);a=p.parse_args()
+    p=argparse.ArgumentParser();p.add_argument("--model",required=True);p.add_argument("--probe",required=True);p.add_argument("--stream-probe");a=p.parse_args()
     with tempfile.TemporaryDirectory() as tmp:
         d=pathlib.Path(tmp);download("transcript/aishell_transcript_v0.8.txt",d/"labels")
         labels=dict(line.split(maxsplit=1) for line in (d/"labels").read_text().splitlines() if len(line.split(maxsplit=1))==2)
@@ -36,4 +36,23 @@ def main():
         if os.getenv("GITHUB_STEP_SUMMARY"):
             with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as f:f.write("\n"+json.dumps(summary)+"\n")
         if cer>.25:raise SystemExit("Recorded-speech absolute accuracy gate failed; do not promote optimized candidate")
+        if a.stream_probe:
+            # Same 800ms/2s queued cadence and final flush as Android.
+            subset=clips[::2];truth=refs[::2];baseline=None
+            for mode in ("base","packed","coalesced"):
+                proc=subprocess.run([a.stream_probe,a.model,mode,*subset],text=True,stdout=subprocess.PIPE,stderr=None,timeout=900)
+                print(proc.stdout,flush=True)
+                hyp=[normalize(line[7:]) for line in proc.stdout.splitlines() if line.startswith("STREAM ")]
+                if proc.returncode or len(hyp)!=len(truth):
+                    if mode=="base":raise RuntimeError("Actual C ABI baseline streaming failed")
+                    print(json.dumps({"stream_mode":mode,"eligible":False,"reason":"native failure or incomplete output"}));continue
+                errors=[edit_distance(r,h) for r,h in zip(truth,hyp)]
+                if baseline is None:baseline=errors
+                rates=[e/max(1,len(r)) for e,r in zip(errors,truth)]
+                valid=all(e<=b and rate<=.25 for e,b,rate in zip(errors,baseline,rates))
+                info={"stream_mode":mode,"eligible":valid,"per_clip_cer":rates,"scope":"ARM64 actual C ABI queued PCM; not phone latency"}
+                print(json.dumps(info),flush=True)
+                if os.getenv("GITHUB_STEP_SUMMARY"):
+                    with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as f:f.write("\n"+json.dumps(info)+"\n")
+                if mode=="base" and not valid:raise RuntimeError("Actual streaming baseline failed per-clip CER gate")
 if __name__=="__main__":main()

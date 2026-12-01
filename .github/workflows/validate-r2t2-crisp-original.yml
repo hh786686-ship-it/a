@@ -18,6 +18,7 @@ on:
       - 'samsung-r2t2/scripts/benchmark_crisp_recorded.py'
       - 'samsung-r2t2/scripts/tune_qwen3.py'
       - 'samsung-r2t2/native_llama/test_crisp_greedy.cpp'
+      - 'samsung-r2t2/native_llama/test_crisp_stream_abi.cpp'
       - '.github/workflows/validate-r2t2-crisp-original.yml'
 permissions:
   contents: read
@@ -46,6 +47,8 @@ jobs:
           python3 samsung-r2t2/scripts/patch_fft_twiddles.py /tmp/crisp
           python3 samsung-r2t2/scripts/patch_simd_mel.py /tmp/crisp
           cp samsung-r2t2/native_llama/test_crisp_greedy.cpp /tmp/crisp/lc_greedy_test.cpp
+          cp samsung-r2t2/native_llama/test_crisp_stream_abi.cpp /tmp/crisp/lc_stream_abi_test.cpp
+          printf '\nadd_executable(lc_stream_abi_test lc_stream_abi_test.cpp)\ntarget_include_directories(lc_stream_abi_test PRIVATE include)\ntarget_link_libraries(lc_stream_abi_test PRIVATE crispasr-lib)\n' >> /tmp/crisp/CMakeLists.txt
           printf '\nadd_executable(lc_greedy_test lc_greedy_test.cpp)\ntarget_link_libraries(lc_greedy_test PRIVATE qwen3_asr)\n' >> /tmp/crisp/CMakeLists.txt
           curl -fL --retry 3 https://github.com/hh786686-ship-it/a/releases/download/samsung-r2t2-a16-v0.24.0/confucius4-r2t2-q3_k.gguf -o /tmp/original.gguf
           echo '95f7fb5d4d2d52abbfbb86157a7cbdff0ac58be4c983a3fb40c89fbe0fcf86cb  /tmp/original.gguf' | sha256sum -c -
@@ -56,13 +59,15 @@ jobs:
         run: |
           set -euo pipefail
           cmake -S /tmp/crisp -B /tmp/crisp/build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang-18 -DCMAKE_CXX_COMPILER=clang++-18 -DBUILD_SHARED_LIBS=OFF -DCRISPASR_BUILD_TESTS=OFF -DCRISPASR_BUILD_EXAMPLES=OFF -DCRISPASR_BUILD_SERVER=OFF -DGGML_VULKAN=OFF -DGGML_CPU_REPACK=OFF
-          cmake --build /tmp/crisp/build --target lc_greedy_test -j 2
+          cmake --build /tmp/crisp/build --target lc_greedy_test lc_stream_abi_test -j 2
           exe=$(find /tmp/crisp/build -name lc_greedy_test -type f -perm -u+x | head -1)
           "$exe" /tmp/original.gguf /tmp/one.pcm /tmp/two.pcm | tee /tmp/standard.txt
       - name: Recorded Mandarin parity and stage profiling
         run: |
           exe=$(find /tmp/crisp/build -name lc_greedy_test -type f -perm -u+x | head -1)
-          python3 samsung-r2t2/scripts/benchmark_crisp_recorded.py --model /tmp/original.gguf --probe "$exe"
+          stream=$(find /tmp/crisp/build -name lc_stream_abi_test -type f -perm -u+x | head -1)
+          test -x "$stream"
+          python3 samsung-r2t2/scripts/benchmark_crisp_recorded.py --model /tmp/original.gguf --probe "$exe" --stream-probe "$stream"
       - name: Profile and recompile full original recognition pipeline
         if: ${{ github.event_name == 'push' || inputs.pgo == true }}
         run: |

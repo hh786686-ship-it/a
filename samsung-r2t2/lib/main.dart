@@ -366,6 +366,7 @@ Future<Map<String,dynamic>> selectIsolatedConfig(Map<String,dynamic> message,voi
   CalibrationResult? baseline,best;
   Map<String,dynamic> winner=candidates.first;
   final report=<Map<String,dynamic>>[];
+  final reportFile=File('$path.calibration-v53-report.json');
   for(var i=0;i<candidates.length;i++){
     final config=candidates[i],name=config['name'] as String;
     if(blocked.contains(name)&&i!=0){report.add({'name':name,'status':'previous crash/timeout'});continue;}
@@ -396,9 +397,13 @@ Future<Map<String,dynamic>> selectIsolatedConfig(Map<String,dynamic> message,voi
       report.add({'name':name,'status':'crash/timeout/error','detail':e.toString()});
       progress('$name failed; isolated process skipped');
       if(i==0)break;
-    }finally{await journal.writeAsString(jsonEncode({'key':key,'blocked':blocked.toList()}),flush:true);}
+    }finally{
+      await journal.writeAsString(jsonEncode({'key':key,'blocked':blocked.toList()}),flush:true);
+      await reportFile.writeAsString(jsonEncode({'winnerSoFar':winner,'trials':report}),flush:true);
+    }
   }
-  await File('$path.calibration-v53-report.json').writeAsString(jsonEncode(report),flush:true);
+  await reportFile.writeAsString(jsonEncode({'winner':winner,'allTrialsReported':report.length==candidates.length,'trials':report}),flush:true);
+  progress(winner==candidates.first?'No faster accuracy-validated candidate selected; using measured CPU baseline':'Selected ${winner['name']} after accuracy, activation and latency checks');
   if(baseline!=null&&report.length==candidates.length&&!report.any((r)=>r['status']=='deferred: severe thermal state'))await file.writeAsString(jsonEncode({'key':key,'config':winner,'time':DateTime.now().millisecondsSinceEpoch}),flush:true);
   return winner;
 }

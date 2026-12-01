@@ -1,0 +1,59 @@
+// Exercise the actual C ABI streaming path used by Flutter, not one-shot generate.
+#include "crispasr_session.h"
+#include <algorithm>
+#include <chrono>
+#include <cstdlib>
+#include <fstream>
+#include <iostream>
+#include <memory>
+#include <string>
+#include <vector>
+// Exact pinned v0.8.55 public ABI layout; session header forward declares it.
+struct crispasr_open_params_v1 {int abi_version,n_threads,use_gpu,verbosity,flash_attn,n_gpu_layers,reserved[6];};
+extern "C" double livechinese_stream_profile(int);
+int main(int argc,char**argv){
+    if(argc<4)return 2;
+    const std::string mode=argv[2];
+    if(mode!="base"&&mode!="packed"&&mode!="coalesced")return 2;
+    const bool opt=mode!="base";
+    setenv("CRISP_AUDIO_WINDOWED_ATTN","1",1);
+    setenv("LIVECHINESE_ACOUSTIC_CACHE","1",1);
+    setenv("CRISPASR_GGUF_MMAP","1",1);
+    setenv("CRISPASR_KV_QUANT","f16",1);
+    for(auto key:{"LIVECHINESE_Q3_BATCH_PREFILL","LIVECHINESE_Q3_PREFILL_TILE8","LIVECHINESE_LAST_FFN","LIVECHINESE_NATIVE_GQA"})setenv(key,opt?"1":"0",1);
+    setenv("LIVECHINESE_COALESCE_BACKLOG",mode=="coalesced"?"1":"0",1);
+    crispasr_open_params_v1 p{};p.abi_version=2;p.n_threads=4;p.use_gpu=0;p.n_gpu_layers=0;
+    std::unique_ptr<crispasr_session,decltype(&crispasr_session_close)> session(
+        crispasr_session_open_with_params(argv[1],"qwen3",&p),crispasr_session_close);
+    if(!session)return 3;
+    crispasr_session_set_max_new_tokens(session.get(),32);
+    if(crispasr_session_stream_kind(session.get())<=0)return 4;
+    for(int i=3;i<argc;i++){
+        std::ifstream f(argv[i],std::ios::binary|std::ios::ate);
+        const auto bytes=f.tellg();if(bytes<=0||bytes%4||bytes>16000*12*4)return 5;
+        std::vector<float> pcm(size_t(bytes)/4);f.seekg(0);
+        if(!f.read(reinterpret_cast<char*>(pcm.data()),bytes))return 5;
+        std::unique_ptr<crispasr_stream,decltype(&crispasr_stream_close)> stream(
+            crispasr_session_stream_open(session.get(),4,800,12000,0,"zh",0),crispasr_stream_close);
+        if(!stream)return 6;
+        char text[32768]={};double t0=0,t1=0;int64_t counter=0;
+        const double before=livechinese_stream_profile(14),calls=livechinese_stream_profile(5);
+        const auto start=std::chrono::steady_clock::now();
+        // First microphone chunk, then two-second queued chunks. All samples
+        // are delivered in order; no dropping even if processing falls behind.
+        size_t off=0;
+        while(off<pcm.size()){
+            const size_t n=std::min(pcm.size()-off,size_t(off?32000:12800));
+            if(crispasr_stream_feed(stream.get(),pcm.data()+off,int(n))<0)return 7;
+            off+=n;
+            if(crispasr_stream_get_text(stream.get(),text,sizeof(text),&t0,&t1,&counter)<0)return 7;
+        }
+        if(crispasr_stream_flush(stream.get())<0)return 8;
+        if(crispasr_stream_get_text(stream.get(),text,sizeof(text),&t0,&t1,&counter)<=0)return 9;
+        std::cout<<"STREAM "<<text<<"\n";
+        std::cout<<"STREAM_PROFILE "<<mode<<" "<<i-3<<" "<<off<<" "
+          <<std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count()<<" "
+          <<livechinese_stream_profile(5)-calls<<" "<<livechinese_stream_profile(14)-before<<"\n";
+    }
+    return 0;
+}
