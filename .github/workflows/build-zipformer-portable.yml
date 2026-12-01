@@ -8,6 +8,9 @@ on:
       - '.github/workflows/build-zipformer-portable.yml'
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   portable:
     runs-on: ubuntu-latest
@@ -103,3 +106,15 @@ jobs:
           path: portable/LiveChineseOffline-Zipformer-Portable.zip
           if-no-files-found: error
           retention-days: 90
+
+      - name: Publish permanent portable ZIP release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh release create v1.9.1-zipformer-portable portable/LiveChineseOffline-Zipformer-Portable.zip \
+            --repo "${{ github.repository }}" \
+            --target "${{ github.sha }}" \
+            --title "Live Chinese Offline Zipformer v1.9.1 Portable Backup" \
+            --notes "Includes a self-contained ARM64 Zipformer APK and transfer instructions. Export overlay settings from the app as a separate JSON file, and import them on the next Android phone. Offline model is bundled in the APK. Compatible hardware/Android and permission re-approval still required. Experimental call audio is not guaranteed. Keep a personal copy outside GitHub."
