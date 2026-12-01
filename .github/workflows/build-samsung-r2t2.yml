@@ -77,6 +77,7 @@ jobs:
           cp android_overrides/AndroidManifest.xml android/app/src/main/AndroidManifest.xml
           cp android_overrides/MainActivity.kt android/app/src/main/kotlin/org/livechinese/r2t2_live_chinese/MainActivity.kt
           cp android_overrides/CalibrationService.kt android/app/src/main/kotlin/org/livechinese/r2t2_live_chinese/CalibrationService.kt
+          cp android_overrides/LiveRecognitionService.kt android/app/src/main/kotlin/org/livechinese/r2t2_live_chinese/LiveRecognitionService.kt
           cp android_overrides/SubtitleOverlayService.kt android/app/src/main/kotlin/org/livechinese/r2t2_live_chinese/SubtitleOverlayService.kt
           rm -f test/widget_test.dart
           python3 - <<'PY'

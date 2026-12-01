@@ -300,6 +300,31 @@ Future<Map<String,dynamic>> selectIsolatedConfig(Map<String,dynamic> message,voi
   return winner;
 }
 
+// The service's root isolate handles platform messages while a second
+// isolate owns synchronous native inference. Both are outside the UI process.
+@pragma('vm:entry-point')
+Future<void> liveRecognitionEntrypoint() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  const channel=MethodChannel('livechinese/recognition');
+  final request=jsonDecode((await channel.invokeMethod<String>('request'))!) as Map;
+  final updates=ReceivePort();
+  SendPort? worker;
+  channel.setMethodCallHandler((call) async {
+    if(call.method=='command'){
+      final command=jsonDecode(call.arguments as String);
+      if(command is Map&&command['op']=='audio')command['pcm']=base64Decode(command['pcm'] as String);
+      worker?.send(command);
+    }
+  });
+  await Isolate.spawn(recognitionWorker,updates.sendPort,onError:updates.sendPort,onExit:updates.sendPort);
+  await for(final event in updates){
+    if(event is SendPort){worker=event;worker!.send(request);}
+    else if(event is Map){await channel.invokeMethod('event',jsonEncode(event));}
+    else {await channel.invokeMethod('event',jsonEncode({'type':'workerExit'}));break;}
+  }
+  updates.close();
+}
+
 /// Recognition runs outside the UI isolate to keep the microphone and screen responsive.
 void recognitionWorker(SendPort parent) async {
   final inbox = ReceivePort();
@@ -582,8 +607,13 @@ class _LiveCaptionsState extends State<LiveCaptions> {
   final _recorder = AudioRecorder();
   StreamSubscription<Uint8List>? _micSub;
   ReceivePort? _updates;
-  Isolate? _worker;
-  SendPort? _send;
+  bool _remoteLive=false;
+  Uint8List? _pendingNativeAudio;
+  void _sendCommand(Object command){
+    if(!_remoteLive)return;
+    unawaited(_overlay.invokeMethod('recognitionCommand',jsonEncode(command)).catchError((Object e){_updates?.sendPort.send(null);return null;}));
+  }
+  void _closeRemote(){_remoteLive=false;unawaited(_overlay.invokeMethod('closeRecognition').catchError((Object _)=>null));}
   final _captions = CaptionLedger();
   String _status = 'Download the model once. Interrupted downloads resume automatically.';
   bool _loaded = false, _listening = false, _downloading = false, _busy = false;
@@ -668,6 +698,8 @@ class _LiveCaptionsState extends State<LiveCaptions> {
   void initState() {
     super.initState();
     _overlay.setMethodCallHandler((call) async {
+      if(call.method=='recognitionEvent'){_updates?.sendPort.send(jsonDecode(call.arguments as String));return;}
+      if(call.method=='recognitionLost'){_updates?.sendPort.send(null);return;}
       if (call.method == 'overlayDismissed') {
         _overlayVisible = false;
         if (_listening) await _toggleMic();
@@ -705,7 +737,8 @@ class _LiveCaptionsState extends State<LiveCaptions> {
     _inFlight=true;
     _decodeStart=DateTime.now();
     _decodePhase='Queued for worker';
-    _send?.send({'op':'audio','run':_run,'pcm':TransferableTypedData.fromList([pcm])});
+    _pendingNativeAudio=pcm;
+    _sendCommand({'op':'audio','run':_run,'pcm':base64Encode(pcm)});
   }
 
   @override
@@ -715,8 +748,8 @@ class _LiveCaptionsState extends State<LiveCaptions> {
     _micSub?.cancel();
     _recorder.stop();
     _recorder.dispose();
-    _send?.send('shutdown');
-    _worker?.kill(priority: Isolate.immediate);
+    _closeRemote();
+    
     _updates?.close();
     super.dispose();
   }
@@ -1047,16 +1080,19 @@ class _LiveCaptionsState extends State<LiveCaptions> {
       }
       if(!mounted)return;
       _updates = ReceivePort();
-      _worker = await Isolate.spawn(recognitionWorker, _updates!.sendPort, onError: _updates!.sendPort, onExit: _updates!.sendPort);
       _updates!.listen((message) {
-        if (message is SendPort) {
-          _send = message;
-          _send!.send(loadMessage);
-        } else if ((message == null || message is List) && mounted) {
+        if ((message == null || message is List) && mounted) {
           _micSub?.cancel();
           unawaited(_recorder.stop());
-          _updates?.close(); _updates = null; _send = null; _worker = null;
-          setState(() { _loadingModel = false; _gpuLayers = 0; _loaded = false; _listening = false; _status = 'Recognition worker stopped: ${message ?? "possibly low memory"}'; });
+          _updates?.close(); _updates = null; _closeRemote();
+          _inFlight=false;_decodeStart=null;
+          if(_draining&&!(_drained?.isCompleted??true))_drained!.complete();
+          final lostBytes=_queuedBytes+(_pendingNativeAudio?.length??0);
+          _pendingNativeAudio=null;_clearAudio();
+          _skippedBytes+=lostBytes;
+          _alternative='';_useOnnx=false;_useNnapi=false;
+          unawaited(_overlay.invokeMethod('stopMicService').catchError((Object _)=>null));
+          setState(() { _loadingModel = false; _gpuLayers = 0; _loaded = false; _listening = false; _status = 'Recognition process stopped; UI recovered. CPU selected. Unprocessed audio: ${(lostBytes/32000).toStringAsFixed(1)}s. Load model again.'; });
         } else if (message is Map && mounted) {
           final run = message['run'];
           if (run is int && run != _run) return;
@@ -1075,7 +1111,7 @@ class _LiveCaptionsState extends State<LiveCaptions> {
               setState(() => _status = 'Listening to phone speaker…');
               break;
             case 'error':
-              if (!_loaded) { _updates?.close(); _updates = null; _worker?.kill(); _worker = null; _send = null; _loadingModel = false; _gpuLayers = 0; unawaited(_clearLoadMarker()); }
+              if (!_loaded) { _updates?.close(); _updates = null; _closeRemote(); _loadingModel = false; _gpuLayers = 0; unawaited(_clearLoadMarker()); }
               _inFlight = false;
               if(_draining&&!(_drained?.isCompleted??true))_drained!.completeError(StateError('Recognition failed while draining'));
               setState(() => _status = 'Recognition error: ${message['message']}');
@@ -1090,6 +1126,7 @@ class _LiveCaptionsState extends State<LiveCaptions> {
               if (_listening) { setState(() => _captions.accept(message['text'] as String)); unawaited(_syncOverlay()); }
               break;
             case 'processed':
+              _pendingNativeAudio=null;
               _decodeStart = null;
               _decodePhase = 'Completed';
               _inFlight = false;
@@ -1108,8 +1145,12 @@ class _LiveCaptionsState extends State<LiveCaptions> {
           }
         }
       });
+      // No raw fixture payload needed by the persistent live process.
+      loadMessage.remove('calibration');loadMessage.remove('calibrationReferences');
+      _remoteLive=true;
+      await _overlay.invokeMethod('startRecognition',jsonEncode(loadMessage));
     } catch (e) {
-      _updates?.close();
+      _closeRemote();_updates?.close();
       _updates = null;
       if (mounted) setState(() { _loadingModel = false; _gpuLayers = 0; _status = 'Cannot start model: $e'; });
     }
@@ -1130,11 +1171,11 @@ class _LiveCaptionsState extends State<LiveCaptions> {
         try{await _drained!.future.timeout(const Duration(seconds:90));}
         catch(_){if(mounted)setState(()=>_status='Timed out finishing queued audio; some audio was not processed.');}
         _draining=false;
-        _send?.send({'op':'stop','run':_run});
+        _sendCommand({'op':'stop','run':_run});
         // Keep the overlay visible to preserve the last subtitles.
         return;
       }
-      if (!_loaded || _send == null) {
+      if (!_loaded || !_remoteLive) {
         if (mounted) setState(() => _status = 'Load the model first.');
         return;
       }
@@ -1148,7 +1189,7 @@ class _LiveCaptionsState extends State<LiveCaptions> {
       _speechBytes = 0; _silentBytes = 0; _nativeTiming = 'No decoded speech yet'; _audioBytes = 0; _processedBytes = 0; _decodeMs = 0; _skippedBytes = 0; _micLevel = 0;
       _clearAudio(); _draining=false; _inFlight = false; _decodeStart = null; _decodePhase = 'Idle';
       unawaited(_syncOverlay());
-      _send!.send({'op': 'start', 'run': nextRun});
+      _sendCommand({'op': 'start', 'run': nextRun});
       final audio = await _recorder.startStream(const RecordConfig(
         encoder: AudioEncoder.pcm16bits,
         sampleRate: 16000, numChannels: 1,

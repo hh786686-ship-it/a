@@ -126,6 +126,90 @@ class MainActivity : FlutterActivity() {
             if (!bound) finish(null, "Cannot start calibration process")
         } catch (e: Exception) { finish(null, e.toString()) }
     }
+    private var liveConnection: ServiceConnection? = null
+    private var liveRemote: Messenger? = null
+    private var livePid = 0
+    private val liveHandler = Handler(Looper.getMainLooper())
+    private var liveDeadline: Runnable? = null
+    private fun closeLive() {
+        liveDeadline?.let { liveHandler.removeCallbacks(it) }
+        liveDeadline = null
+        val conn = liveConnection
+        liveConnection = null
+        liveRemote = null
+        if (livePid > 0 && livePid != android.os.Process.myPid()) {
+            try { android.os.Process.killProcess(livePid) } catch (_: Exception) {}
+        }
+        livePid = 0
+        if (conn != null) try { unbindService(conn) } catch (_: Exception) {}
+    }
+    private fun liveWatchdog(channel: MethodChannel, milliseconds: Long) {
+        liveDeadline?.let { liveHandler.removeCallbacks(it) }
+        liveDeadline = Runnable {
+            closeLive()
+            channel.invokeMethod("recognitionLost", "Native recognition watchdog expired")
+        }
+        liveHandler.postDelayed(liveDeadline!!, milliseconds)
+    }
+    private fun startLive(request: String, channel: MethodChannel, result: MethodChannel.Result) {
+        closeLive()
+        lateinit var conn: ServiceConnection
+        fun lost(reason: String) {
+            if (liveConnection !== conn) return
+            closeLive()
+            channel.invokeMethod("recognitionLost", reason)
+        }
+        val reply = Messenger(Handler(Looper.getMainLooper()) { msg ->
+            if (liveConnection === conn) {
+                if (msg.what == 3) livePid = msg.data.getInt("pid")
+                if (msg.what == 5) {
+                    val event = msg.data.getString("event") ?: "{}"
+                    val kind = try { org.json.JSONObject(event).optString("type") } catch (_: Exception) { "" }
+                    if (kind in listOf("ready","started","processed","stopped","error")) {
+                        liveDeadline?.let { liveHandler.removeCallbacks(it) }
+                        liveDeadline = null
+                    }
+                    if (kind == "workerExit") lost("Recognition worker exited")
+                    else channel.invokeMethod("recognitionEvent",event)
+                }
+            }
+            true
+        })
+        conn = object : ServiceConnection {
+            override fun onServiceConnected(name: ComponentName, binder: IBinder) {
+                if (liveConnection !== this) return
+                try {
+                    val remote = Messenger(binder)
+                    liveRemote = remote
+                    val msg = Message.obtain(null, 1)
+                    msg.replyTo = reply
+                    msg.data.putString("request",request)
+                    remote.send(msg)
+                } catch (e: Exception) { lost(e.toString()) }
+            }
+            override fun onServiceDisconnected(name: ComponentName) { lost("Native recognition process exited") }
+            override fun onBindingDied(name: ComponentName) { lost("Recognition binding died") }
+            override fun onNullBinding(name: ComponentName) { lost("Recognition service unavailable") }
+        }
+        liveConnection = conn
+        try {
+            if (!bindService(Intent(this,LiveRecognitionService::class.java),conn,Context.BIND_AUTO_CREATE)) {
+                closeLive();result.error("LIVE","Cannot bind recognition process",null);return
+            }
+            liveWatchdog(channel,180000)
+            result.success(null)
+        } catch (e: Exception) { closeLive();result.error("LIVE",e.toString(),null) }
+    }
+    private fun sendLive(command: String, channel: MethodChannel, result: MethodChannel.Result) {
+        try {
+            val remote = liveRemote ?: error("Recognition process unavailable")
+            val msg = Message.obtain(null,4)
+            msg.data.putString("command",command)
+            remote.send(msg)
+            liveWatchdog(channel,90000)
+            result.success(null)
+        } catch (e: Exception) { closeLive();result.error("LIVE",e.toString(),null) }
+    }
     private val channelName = "livechinese/overlay"
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -165,6 +249,13 @@ class MainActivity : FlutterActivity() {
         channel.setMethodCallHandler { call, result ->
                 when (call.method) {
                     "calibrationTrial" -> runCalibration(call.arguments as String, result)
+                    "startRecognition" -> startLive(call.arguments as String, channel, result)
+                    "recognitionCommand" -> sendLive(call.arguments as String, channel, result)
+                    "closeRecognition" -> { closeLive(); result.success(null) }
+                    "thermalStatus" -> {
+                        val power = getSystemService(Context.POWER_SERVICE) as PowerManager
+                        result.success(if (Build.VERSION.SDK_INT >= 29) power.currentThermalStatus else -1)
+                    }
                     "importModel", "exportModel" -> {
                         if (transferResult != null) { result.error("BUSY", "Transfer already active", null) }
                         else {
