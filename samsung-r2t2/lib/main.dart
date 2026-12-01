@@ -127,6 +127,8 @@ class CrispCaptionEngine implements CaptionEngine,CalibrationCadence {
   final CrispasrSession session;
   StreamingSession? _stream;
   String _text='';
+  final counts=List<double>.filled(15,0);
+  void _collect(List<double>? before){final after=CrispProfile.snapshot();if(before==null||after==null)return;for(var i=0;i<15;i++)counts[i]+=math.max(0.0,after[i]-before[i]);}
   final int stepMs,lengthMs;
   @override
   int get calibrationStepMs=>stepMs;
@@ -138,13 +140,17 @@ class CrispCaptionEngine implements CaptionEngine,CalibrationCadence {
   }
   @override
   String feed(Float32List pcm){
+    final before=CrispProfile.snapshot();
     final update=_stream!.feed(pcm);
+    _collect(before);
     if(update!=null)_text=update.text;
     return _text;
   }
   @override
   String finish(){
+    final before=CrispProfile.snapshot();
     final update=_stream!.flush();
+    _collect(before);
     if(update!=null)_text=update.text;
     _stream!.close();_stream=null;return _text;
   }
@@ -152,9 +158,10 @@ class CrispCaptionEngine implements CaptionEngine,CalibrationCadence {
   void close(){_stream?.close();_stream=null;session.close();}
 }
 
-CrispCaptionEngine openOriginal(Map message,{int step=800,int window=12000,int? nThreads,bool cache=false,bool greedy=false,bool preload=false,bool parallel=false,int gpuLayers=0,bool encoderGpu=false,bool batched=false}){
+CrispCaptionEngine openOriginal(Map message,{int step=800,int window=12000,int? nThreads,bool cache=false,bool greedy=false,bool preload=false,bool parallel=false,int gpuLayers=0,bool encoderGpu=false,bool batched=false,bool wide=false}){
     final path=message['path'] as String,threads=message['threads'] as int? ?? 4;
     setNativeEnv('LIVECHINESE_Q3_BATCH_PREFILL',batched?'1':'0');
+    setNativeEnv('LIVECHINESE_Q3_PREFILL_TILE8',wide?'1':'0');
     setNativeEnv('LIVECHINESE_GPU_PREFIX',(gpuLayers>0||encoderGpu)?'1':'0');
     setNativeEnv('CRISP_AUDIO_WINDOWED_ATTN','1');
     setNativeEnv('LIVECHINESE_ACOUSTIC_CACHE','1');
@@ -181,7 +188,7 @@ CrispCaptionEngine openOriginal(Map message,{int step=800,int window=12000,int? 
 CrispCaptionEngine openOriginalConfig(Map message,Map config)=>openOriginal(message,
     step:config['step'] as int? ?? 800,window:config['window'] as int? ?? 12000,
     nThreads:config['threads'] as int?,cache:config['cache']==true,greedy:config['greedy']==true,
-    batched:config['batched']==true,parallel:config['parallel']==true,
+    batched:config['batched']==true,wide:config['wide']==true,parallel:config['parallel']==true,
     preload:config['preload']==true,gpuLayers:config['layers'] as int? ?? 0,encoderGpu:config['encoderGpu']==true);
 
 List<CalibrationSample> calibrationFixtures(Map message){
@@ -212,11 +219,9 @@ Future<void> calibrationEntrypoint() async {
     request['calibration']=(request['calibration'] as List).map((e)=>base64Decode(e as String)).toList();
     final fixtures=calibrationFixtures(request);
     final engine=openOriginalConfig(request,request['config'] as Map);
-    final before=CrispProfile.snapshot();
     try{
       final measured=await calibrate(engine,fixtures);
-      final after=CrispProfile.snapshot();
-      final counts=List<double>.generate(15,(i)=>after==null||before==null?0.0:math.max(0.0,after[i]-before[i]));
+      final counts=engine.counts;
       await channel.invokeMethod('complete',jsonEncode({'transcripts':measured.transcripts,'first':measured.firstCaptionMs,'final':measured.finalDelayMs,'counts':counts}));
     }finally{engine.close();}
   }catch(e){await channel.invokeMethod('complete',jsonEncode({'error':e.toString()}));}
@@ -239,6 +244,7 @@ Future<Map<String,dynamic>> selectIsolatedConfig(Map<String,dynamic> message,voi
   final candidates=<Map<String,dynamic>>[
     {'name':'CPU baseline'},
     {'name':'Batched Q3 prefill','batched':true,'greedy':true,'cache':true},
+    {'name':'Batched Q3 tile 8','batched':true,'greedy':true,'cache':true,'wide':true},
     {'name':'Batched Q3 only','batched':true},
     {'name':'Fused and cached','greedy':true,'cache':true},
     if(exhaustive) ...[
@@ -285,7 +291,7 @@ Future<Map<String,dynamic>> selectIsolatedConfig(Map<String,dynamic> message,voi
       if(i==0){baseline=measured;best=measured;}
       final valid=baseline!=null&&passesAccuracy(fixtures,baseline.transcripts,measured.transcripts);
       final active=(config['batched']!=true||counts[14]>0)&&(config['greedy']!=true||counts[13]>0);
-      final faster=best!=null&&measured.score<best.score&&measured.firstCaptionMs<=baseline!.firstCaptionMs;
+      final faster=best!=null&&baseline!=null&&measured.score<best.score&&measured.firstCaptionMs<=baseline.firstCaptionMs&&measured.finalDelayMs<=baseline.finalDelayMs;
       if(i!=0&&valid&&active&&faster){winner=config;best=measured;}
       report.add({'name':name,'accuracy':valid,'active':active,'first':measured.firstCaptionMs,'final':measured.finalDelayMs,'batched':counts[14],'greedy':counts[13]});
       progress('$name: accuracy ${valid?"pass":"fail"}, activation ${active?"pass":"fail"}, first ${measured.firstCaptionMs}ms, final ${measured.finalDelayMs}ms');
@@ -662,6 +668,9 @@ class _LiveCaptionsState extends State<LiveCaptions> {
   int _speechBytes = 0, _silentBytes = 0;
   String _nativeTiming = 'No decoded speech yet';
   String _activeBackend = '';
+  String _thermal='Unknown';
+  Timer? _thermalTimer;
+  Future<void> _readThermal() async {try{final v=await _overlay.invokeMethod<int>('thermalStatus')??-1;if(mounted)setState(()=>_thermal=const ['None','Light','Moderate','Severe','Critical','Emergency','Shutdown'].asMap()[v]??'Unknown');}catch(_){} }
   File? _loadMarker;
   bool _checkingRecovery = true;
 
@@ -697,6 +706,7 @@ class _LiveCaptionsState extends State<LiveCaptions> {
   @override
   void initState() {
     super.initState();
+    _thermalTimer=Timer.periodic(const Duration(seconds:5),(_)=>unawaited(_readThermal()));
     _overlay.setMethodCallHandler((call) async {
       if(call.method=='recognitionEvent'){_updates?.sendPort.send(jsonDecode(call.arguments as String));return;}
       if(call.method=='recognitionLost'){_updates?.sendPort.send(null);return;}
@@ -743,6 +753,7 @@ class _LiveCaptionsState extends State<LiveCaptions> {
 
   @override
   void dispose() {
+    _thermalTimer?.cancel();
     _overlay.setMethodCallHandler(null);
     _downloadClient?.close(force: true);
     _micSub?.cancel();
@@ -1220,7 +1231,7 @@ class _LiveCaptionsState extends State<LiveCaptions> {
         _status = 'Listening to phone speaker…';
       });
     } catch (e) {
-      _send?.send({'op': 'stop', 'run': _run});
+      _sendCommand({'op': 'stop', 'run': _run});
       try { await _overlay.invokeMethod('stopMicService'); } catch (_) {}
       if (mounted) setState(() => _status = 'Microphone error: $e');
     } finally {
@@ -1282,7 +1293,7 @@ class _LiveCaptionsState extends State<LiveCaptions> {
           const Text('Calibration runs in a separate process, with a three-minute watchdog per trial. If loading stops responding, force-stop the app; your verified model remains saved.',style:TextStyle(color:Colors.white70,fontSize:12)),
         ],
         if (_listening) ...[
-          Text('Active: $_activeBackend',style:const TextStyle(color:Colors.white70,fontSize:12)),
+          Text('Active: $_activeBackend · thermal $_thermal',style:const TextStyle(color:Colors.white70,fontSize:12)),
           LinearProgressIndicator(value: (_micLevel * 8).clamp(0.0, 1.0).toDouble()),
           Text('$_nativeTiming · speech ${(_speechBytes / 32000).toStringAsFixed(1)}s · silence ${(_silentBytes / 32000).toStringAsFixed(1)}s', style: const TextStyle(color: Colors.white70, fontSize: 12)),
           Text('Inference: $_decodePhase · ${_decodeStart == null ? 0 : DateTime.now().difference(_decodeStart!).inSeconds}s running · queue ${(_queuedBytes / 32000).toStringAsFixed(1)}s', style: const TextStyle(color: Colors.white, fontSize: 13)),

@@ -19,17 +19,17 @@ int main(int argc,char**argv){
         // Compare the exact packed-weight tile against GGML on deterministic
         // nontrivial signed scales, all high-mask bits and four activation rows.
         constexpr int nb=8,k=nb*256;
-        lc_prefill::Q3 w[nb]; lc_prefill::Q8 q[4*nb];
+        lc_prefill::Q3 w[nb]; lc_prefill::Q8 q[8*nb];
         uint32_t state=1234567;
         auto rng=[&](){state=state*1664525u+1013904223u;return state;};
         for(int trial=0;trial<80;trial++){
             for(auto& b:w){for(auto& v:b.h)v=rng()>>24;for(auto& v:b.q)v=rng()>>24;for(auto& v:b.scales)v=rng()>>24;b.d=ggml_fp32_to_fp16(0.001f+0.0001f*(rng()%20));}
             for(auto& b:q){b.d=0.001f+0.0001f*(rng()%20);for(auto& v:b.q)v=int(rng()%255)-127;for(auto& v:b.sums)v=0;}
-            float out[4];lc_prefill::tile(w,q,nb,4,out);
+            float out[8];lc_prefill::tile(w,q,nb,8,out);
             const auto* tr=ggml_get_type_traits_cpu(GGML_TYPE_Q3_K);
-            for(int t=0;t<4;t++){float ref=0;tr->vec_dot(k,&ref,0,w,0,q+t*nb,0,1);if(std::abs(out[t]-ref)>0.0001f*(1+std::abs(ref)))return 6;}
+            for(int t=0;t<8;t++){float ref=0;tr->vec_dot(k,&ref,0,w,0,q+t*nb,0,1);if(std::abs(out[t]-ref)>0.0001f*(1+std::abs(ref)))return 6;}
         }
-        std::cout<<"320 batched Q3 dot comparisons passed\n";
+        std::cout<<"640 batched Q3 dot comparisons passed\n";
     }
 #endif
     auto p=qwen3_asr_context_default_params();p.n_threads=4;p.use_gpu=false;p.flash_attn=false;
@@ -64,6 +64,10 @@ int main(int argc,char**argv){
         const auto before=lc_qwen3_greedy_calls();
         const auto batch_before=lc_qwen3_decoder_stat(7);
         auto fused=run(true);
+        setenv("LIVECHINESE_Q3_PREFILL_TILE8","1",1);
+        auto wide=run(true);
+        unsetenv("LIVECHINESE_Q3_PREFILL_TILE8");
+        if(wide!=ordinary)return 7;
         const auto hits=lc_qwen3_greedy_calls()-before;
         std::cout<<"Fused vocabulary reductions executed: "<<hits<<"\n";
         std::cout<<"Batched Q3 prefill nodes executed: "<<lc_qwen3_decoder_stat(7)-batch_before<<"\n";

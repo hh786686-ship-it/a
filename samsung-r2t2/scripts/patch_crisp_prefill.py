@@ -15,6 +15,8 @@ edit("qwen3_asr.cpp",
     "    ggml_cgraph* gf = qwen3_asr_build_graph_llm_kv(ctx, n_past, n_tokens,true,false,greedy_id!=nullptr);",
     """    const char* batch_opt=std::getenv("LIVECHINESE_Q3_BATCH_PREFILL");
     lc_prefill::enabled=!ctx->params.use_gpu&&batch_opt&&*batch_opt=='1'&&lc_prefill::supported();
+    const char* tile_opt=std::getenv("LIVECHINESE_Q3_PREFILL_TILE8");
+    lc_prefill::wide=tile_opt&&*tile_opt=='1';
     lc_prefill::planned=0;
     ggml_cgraph* gf = qwen3_asr_build_graph_llm_kv(ctx, n_past, n_tokens,true,false,greedy_id!=nullptr);
     lc_prefill::enabled=false;""")
