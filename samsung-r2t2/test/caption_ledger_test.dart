@@ -29,6 +29,24 @@ void main() {
     expect(l.rows.last, '新字幕');
   });
 
+  test('revisable original-model snapshots replace erroneous words and do not duplicate',(){
+    final l=CaptionLedger();
+    l.acceptRevision('温室效率');
+    l.acceptRevision('温室效应');
+    l.acceptRevision('温室效应让地球');
+    l.acceptRevision('温室效应让地球');
+    expect(l.rows.last,'温室效应让地球');
+    l.acceptRevision('温室');
+    expect(l.rows.last,'温室');
+  });
+  test('revisable snapshots preserve the bounded row layout',(){
+    final l=CaptionLedger();
+    final text=List.filled(6,'一二三四五六七八九十甲乙丙丁戊').join()+'尾';
+    l.acceptRevision(text);
+    expect(l.rows.length,5);
+    expect(l.rows.take(4).every((r)=>r.runes.length==15),isTrue);
+    expect(l.rows.last,'尾');
+  });
   test('restart clears previous captions', () {
     final l = CaptionLedger();
     l.accept('旧字幕');

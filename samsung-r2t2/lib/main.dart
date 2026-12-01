@@ -192,6 +192,7 @@ class CrispCaptionEngine implements CaptionEngine,CalibrationCadence {
 CrispCaptionEngine openOriginal(Map message,{int step=800,int window=12000,int? nThreads,bool cache=false,bool greedy=false,bool preload=false,bool parallel=false,int gpuLayers=0,bool encoderGpu=false,bool batched=false,bool wide=false,bool encoderBatch=false,bool prune=false,bool gqa=false,bool coalesce=false}){
     final path=message['path'] as String,threads=message['threads'] as int? ?? 4;
     setNativeEnv('LIVECHINESE_Q3_BATCH_PREFILL',batched?'1':'0');
+    setNativeEnv('LIVECHINESE_REVISE_PREFIX','1');
     setNativeEnv('LIVECHINESE_LAST_FFN',prune?'1':'0');
     setNativeEnv('LIVECHINESE_NATIVE_GQA',gqa?'1':'0');
     setNativeEnv('LIVECHINESE_COALESCE_BACKLOG',coalesce?'1':'0');
@@ -343,6 +344,8 @@ Future<Map<String,dynamic>> selectIsolatedConfig(Map<String,dynamic> message,voi
     if(message['compact']==true) {'name':'CPU F16 KV','kv':'f16'} else {'name':'CPU Q8 KV','kv':'q8'},
     {'name':'Packed Q3 alone','kv':'f16','batched':true},
     {'name':'Exact audio caching','cache':true},
+    {'name':'Revisable packed + fused + cached','kv':'f16','batched':true,'wide':true,'greedy':true,'cache':true},
+    {'name':'Revisable packed 1600 ms','kv':'f16','batched':true,'wide':true,'greedy':true,'cache':true,'step':1600},
     {'name':'CPU F16 native GQA/pruned FFN','kv':'f16','gqa':true,'prune':true},
     {'name':'Packed Q3 + native GQA','kv':'f16','gqa':true,'prune':true,'batched':true,'wide':true},
     {'name':'Packed Q3 + backlog combining','kv':'f16','gqa':true,'prune':true,'batched':true,'wide':true,'coalesce':true,'segment':6000},
@@ -523,6 +526,7 @@ void recognitionWorker(SendPort parent) async {
         }
         final layers = message['layers'] as int? ?? 0;
         setNativeEnv('LIVECHINESE_Q3_BATCH_PREFILL','0');
+        setNativeEnv('LIVECHINESE_REVISE_PREFIX','1');
         setNativeEnv('LIVECHINESE_LAST_FFN','0');
         setNativeEnv('LIVECHINESE_NATIVE_GQA','0');
         setNativeEnv('LIVECHINESE_COALESCE_BACKLOG','0');
@@ -612,7 +616,7 @@ void recognitionWorker(SendPort parent) async {
             if(callsWithoutActivation>=3)detail+=' · WARNING packed Q3 not executing';
           }
           parent.send({'type':'timing','run':run,'text':detail});
-          parent.send({'type':'cumulativeCaption','run':run,'text':streamText});
+          parent.send({'type':'cumulativeCaption','run':run,'text':streamText,'revisable':true});
         } else if (alternative != null) {
           if (streamSamples == 0 && !speech) {
             parent.send({'type':'processed','run':run,'bytes':data.length,'ms':watch.elapsedMilliseconds,'speech':false});
@@ -656,7 +660,7 @@ void recognitionWorker(SendPort parent) async {
             nativeStream = session!.openStream(stepMs: 800, lengthMs: 12000, language: 'zh');
             streamSamples = 0; streamText = '';
           }
-          parent.send({'type':'cumulativeCaption','run':run,'text':committedText + streamText});
+          parent.send({'type':'cumulativeCaption','run':run,'text':committedText + streamText,'revisable':true});
           parent.send({'type':'timing','run':run,'text':CrispProfile.report(beforeProfile,CrispProfile.snapshot())});
         } else if (speech) {
           // Normalize quiet speech without amplifying rejected silence.
@@ -686,7 +690,7 @@ void recognitionWorker(SendPort parent) async {
           if(streamSamples>0){
             if(alternative!=null)streamText=alternative!.finish();
             else if(nativeStream!=null){final end=nativeStream!.flush();if(end!=null)streamText=end.text;}
-            parent.send({'type':'cumulativeCaption','run':run,'text':committedText+streamText});
+            parent.send({'type':'cumulativeCaption','run':run,'text':committedText+streamText,'revisable':alternative is LiveCrispDriver||nativeStream!=null});
           }
         }catch(e){parent.send({'type':'error','run':run,'message':'Final flush: $e'});}
         closeStream();
@@ -732,6 +736,15 @@ class CaptionLedger {
     }
   }
 
+  // Original-model snapshots may correct earlier characters in the active
+  // segment. Re-render the bounded visible tail instead of freezing errors.
+  void acceptRevision(String cumulative) {
+    final runes=cumulative.runes.where((r)=>r!=10&&r!=13).toList();
+    final start=math.max(0,runes.length~/rowWidth-4)*rowWidth;
+    reset();
+    _append(runes.skip(start));
+    _lastModelText=cumulative;
+  }
   void acceptChunk(String text) { _append(text.runes); }
 
   void _append(Iterable<int> runes) {
@@ -1289,7 +1302,7 @@ class _LiveCaptionsState extends State<LiveCaptions> {
               setState(() => _nativeTiming = message['text'] as String);
               break;
             case 'cumulativeCaption':
-              if (_listening) { setState(() => _captions.accept(message['text'] as String)); unawaited(_syncOverlay()); }
+              if (_listening) { setState(() {final text=message['text'] as String;if(message['revisable']==true)_captions.acceptRevision(text);else _captions.accept(text);}); unawaited(_syncOverlay()); }
               break;
             case 'processed':
               _pendingNativeAudio=null;

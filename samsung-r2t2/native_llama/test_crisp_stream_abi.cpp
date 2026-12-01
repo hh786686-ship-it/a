@@ -20,6 +20,9 @@ int main(int argc,char**argv){
     setenv("LIVECHINESE_ACOUSTIC_CACHE","1",1);
     setenv("CRISPASR_GGUF_MMAP","1",1);
     setenv("CRISPASR_KV_QUANT","f16",1);
+    setenv("LIVECHINESE_REVISE_PREFIX","1",1);
+    setenv("LIVECHINESE_CRISP_GREEDY",opt?"1":"0",1);
+    setenv("LIVECHINESE_CRISP_TOKEN_CACHE",opt?"1":"0",1);
     for(auto key:{"LIVECHINESE_Q3_BATCH_PREFILL","LIVECHINESE_Q3_PREFILL_TILE8","LIVECHINESE_LAST_FFN","LIVECHINESE_NATIVE_GQA"})setenv(key,opt?"1":"0",1);
     setenv("LIVECHINESE_COALESCE_BACKLOG",mode=="coalesced"?"1":"0",1);
     crispasr_open_params_v1 p{};p.abi_version=2;p.n_threads=4;p.use_gpu=0;p.n_gpu_layers=0;
