@@ -10,6 +10,12 @@ def edit(path,a,b):
     p=root/path;s=p.read_text()
     assert s.count(a)==1,(path,a,s.count(a))
     p.write_text(s.replace(a,b))
+def edit_kv(a,b):
+    p=root/"qwen3_asr.cpp";s=p.read_text()
+    marker="static ggml_cgraph* qwen3_asr_build_graph_llm_kv("
+    i=s.index(marker);tail=s[i:]
+    assert tail.count(a)==1,(a,tail.count(a))
+    p.write_text(s[:i]+tail.replace(a,b))
 # Avoid computing final-layer FFN for previous tokens. All layer K/V writes
 # still occur. The last layer's per-position FFN cannot affect earlier K/V.
 edit("qwen3_asr.cpp",
@@ -26,7 +32,7 @@ edit("qwen3_asr.cpp",
 edit("qwen3_asr.cpp",
     "/*gqa_mode*/ core_attn::GQA_MANUAL_CONT,",
     "/*gqa_mode*/ native_gqa ? core_attn::GQA_NATIVE : core_attn::GQA_MANUAL_CONT,")
-edit("qwen3_asr.cpp",
+edit_kv(
     "        // ---- FFN ----\n        residual = cur;",
     """        // ---- FFN ----
         if(prune&&il+1==hp.llm_n_layers)

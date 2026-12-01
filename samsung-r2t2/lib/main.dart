@@ -111,14 +111,14 @@ class CrispProfile {
   static List<double>? snapshot(){
     try{
       _read??=ffi.DynamicLibrary.open('libcrispasr.so').lookupFunction<ffi.Double Function(ffi.Int32),double Function(int)>('livechinese_stream_profile');
-      return List<double>.generate(16,(i)=>_read!(i));
+      return List<double>.generate(18,(i)=>_read!(i));
     }catch(_){return null;}
   }
   static String report(List<double>? before,List<double>? after){
     if(before==null||after==null)return 'Original native profiling unavailable';
-    final d=List<double>.generate(16,(i)=>math.max(0.0,after[i]-before[i]));
+    final d=List<double>.generate(18,(i)=>math.max(0.0,after[i]-before[i]));
     if(d[5]==0)return 'No new native model call in this audio chunk';
-    return 'Mel ${d[0].round()}ms · encoder ${d[1].round()}ms · prefill ${d[2].round()}ms · generation ${d[3].round()}ms · ${d[4].round()} tokens / ${d[5].round()} calls · KV reused ${d[7].round()} / new ${d[8].round()} · graph setup ${d[9].round()}ms / compute ${d[10].round()}ms · fused greedy ${d[13].round()} · batched Q3 ${d[14].round()} · encoder Q3 ${d[15].round()}';
+    return 'Mel ${d[0].round()}ms · encoder ${d[1].round()}ms · prefill ${d[2].round()}ms · generation ${d[3].round()}ms · ${d[4].round()} tokens / ${d[5].round()} calls · KV reused ${d[7].round()} / new ${d[8].round()} · graph setup ${d[9].round()}ms / compute ${d[10].round()}ms · fused greedy ${d[13].round()} · batched Q3 ${d[14].round()} · encoder Q3 ${d[15].round()} · final FFN ${d[16].round()} · native GQA ${d[17].round()}';
   }
 }
 
@@ -155,9 +155,9 @@ class CrispCaptionEngine implements CaptionEngine,CalibrationCadence {
   final CrispasrSession session;
   StreamingSession? _stream;
   String _text='';
-  final counts=List<double>.filled(16,0);
+  final counts=List<double>.filled(18,0);
   final _hint=MobilePerformanceHint();
-  void _collect(List<double>? before){final after=CrispProfile.snapshot();if(before==null||after==null)return;for(var i=0;i<16;i++)counts[i]+=math.max(0.0,after[i]-before[i]);}
+  void _collect(List<double>? before){final after=CrispProfile.snapshot();if(before==null||after==null)return;for(var i=0;i<18;i++)counts[i]+=math.max(0.0,after[i]-before[i]);}
   final int stepMs,lengthMs;
   @override
   int get calibrationStepMs=>stepMs;
@@ -189,9 +189,12 @@ class CrispCaptionEngine implements CaptionEngine,CalibrationCadence {
   void close(){_hint.close();_stream?.close();_stream=null;session.close();}
 }
 
-CrispCaptionEngine openOriginal(Map message,{int step=800,int window=12000,int? nThreads,bool cache=false,bool greedy=false,bool preload=false,bool parallel=false,int gpuLayers=0,bool encoderGpu=false,bool batched=false,bool wide=false,bool encoderBatch=false}){
+CrispCaptionEngine openOriginal(Map message,{int step=800,int window=12000,int? nThreads,bool cache=false,bool greedy=false,bool preload=false,bool parallel=false,int gpuLayers=0,bool encoderGpu=false,bool batched=false,bool wide=false,bool encoderBatch=false,bool prune=false,bool gqa=false,bool coalesce=false}){
     final path=message['path'] as String,threads=message['threads'] as int? ?? 4;
     setNativeEnv('LIVECHINESE_Q3_BATCH_PREFILL',batched?'1':'0');
+    setNativeEnv('LIVECHINESE_LAST_FFN',prune?'1':'0');
+    setNativeEnv('LIVECHINESE_NATIVE_GQA',gqa?'1':'0');
+    setNativeEnv('LIVECHINESE_COALESCE_BACKLOG',coalesce?'1':'0');
     setNativeEnv('LIVECHINESE_Q3_PREFILL_TILE8',wide?'1':'0');
     setNativeEnv('LIVECHINESE_Q3_ENCODER_BATCH',encoderBatch?'1':'0');
     setNativeEnv('LIVECHINESE_GPU_PREFIX',(gpuLayers>0||encoderGpu)?'1':'0');
@@ -217,11 +220,54 @@ CrispCaptionEngine openOriginal(Map message,{int step=800,int window=12000,int? 
     return CrispCaptionEngine(model,stepMs:step,lengthMs:window);
   }
 
-CrispCaptionEngine openOriginalConfig(Map message,Map config)=>openOriginal(message,
+/// One implementation shared by device calibration and live recognition.
+/// Same PCM gain, segmentation, stream flush, and final text in both paths.
+class LiveCrispDriver implements CaptionEngine,CalibrationCadence {
+  final CrispCaptionEngine raw;
+  final int segmentMs;
+  LiveCrispDriver(this.raw,{this.segmentMs=8000});
+  int samples=0;
+  double gain=1,noiseFloor=0.0000001;
+  String committed='',current='';
+  List<double> get counts=>raw.counts;
+  @override int get calibrationStepMs=>raw.stepMs;
+  @override void start(){raw.start();samples=0;gain=1;noiseFloor=0.0000001;committed='';current='';}
+  @override String feed(Float32List pcm){
+    if(pcm.isEmpty)return committed+current;
+    double energy=0,peak=0;
+    for(final v in pcm){energy+=v*v;peak=math.max(peak,v.abs());}
+    final mean=energy/pcm.length;
+    final speech=mean>=math.max(0.000004,noiseFloor*4)||(peak>=0.025&&mean>=0.000001);
+    if(!speech)noiseFloor=noiseFloor*0.9+mean*0.1;
+    if(samples==0&&!speech)return committed;
+    if(samples==0)gain=math.min(8.0,math.min(0.06/math.sqrt(math.max(mean,1e-10)),0.95/math.max(peak,0.000001)));
+    // Do not mutate calibration fixture memory (or caller-owned PCM).
+    final input=gain>1?Float32List.fromList(pcm):pcm;
+    if(gain>1)for(var i=0;i<input.length;i++)input[i]=(input[i]*gain).clamp(-1.0,1.0).toDouble();
+    current=raw.feed(input);samples+=input.length;
+    if(samples>=segmentMs*16||(!speech&&samples>=16000)){
+      committed+=raw.finish();raw.start();samples=0;current='';
+    }
+    return committed+current;
+  }
+  @override String finish(){
+    if(samples>0){committed+=raw.finish();samples=0;current='';}
+    return committed;
+  }
+  @override void close()=>raw.close();
+}
+LiveCrispDriver openOriginalConfig(Map message,Map config){
+  final opts=Map.of(message);
+  if(config['kv']=='f16')opts['compact']=false;
+  if(config['kv']=='q8')opts['compact']=true;
+  final raw=openOriginal(opts,
     step:config['step'] as int? ?? 800,window:config['window'] as int? ?? 12000,
     nThreads:config['threads'] as int?,cache:config['cache']==true,greedy:config['greedy']==true,
     batched:config['batched']==true,wide:config['wide']==true,encoderBatch:config['encoderBatch']==true,parallel:config['parallel']==true,
-    preload:config['preload']==true,gpuLayers:config['layers'] as int? ?? 0,encoderGpu:config['encoderGpu']==true);
+    preload:config['preload']==true,gpuLayers:config['layers'] as int? ?? 0,encoderGpu:config['encoderGpu']==true,
+    prune:config['prune']==true,gqa:config['gqa']==true,coalesce:config['coalesce']==true);
+  return LiveCrispDriver(raw,segmentMs:config['segment'] as int? ?? 8000);
+}
 
 List<CalibrationSample> calibrationFixtures(Map message){
   final raw=(message['calibration'] as List).cast<Uint8List>();
@@ -259,9 +305,9 @@ Future<void> calibrationEntrypoint() async {
     final fixtures=calibrationFixtures(request);
     final engine=openOriginalConfig(request,request['config'] as Map);
     try{
-      final measured=await calibrate(engine,fixtures);
+      final measured=await calibrate(engine,fixtures,liveReplay:true);
       final counts=engine.counts;
-      await channel.invokeMethod('complete',jsonEncode({'transcripts':measured.transcripts,'first':measured.firstCaptionMs,'final':measured.finalDelayMs,'counts':counts}));
+      await channel.invokeMethod('complete',jsonEncode({'transcripts':measured.transcripts,'first':measured.firstCaptionMs,'final':measured.finalDelayMs,'compute':measured.computeMs,'backlog':measured.peakBacklogMs,'counts':counts}));
     }finally{engine.close();}
   }catch(e){await channel.invokeMethod('complete',jsonEncode({'error':e.toString()}));}
 }
@@ -276,28 +322,35 @@ Future<Map<String,dynamic>> selectIsolatedConfig(Map<String,dynamic> message,voi
   final path=message['path'] as String;
   final stat=await File(path).stat();
   final key=jsonEncode([q3Hash,stat.size,stat.modified.millisecondsSinceEpoch,Platform.operatingSystemVersion,threads,message['compact'],message['flash'],message['calibrationReferences'],for(final b in (message['calibration'] as List).cast<Uint8List>())sha256.convert(b).toString()]);
-  final file=File('$path.calibration-v52-${exhaustive?"exhaustive":"quick"}.json');
-  final journal=File('$path.calibration-v52-trial.json');
+  final file=File('$path.calibration-v53-${exhaustive?"exhaustive":"quick"}.json');
+  final journal=File('$path.calibration-v53-trial.json');
   final blocked=<String>{};
   try{final prev=jsonDecode(await journal.readAsString()) as Map;if(prev['key']==key)blocked.addAll((prev['blocked'] as List).cast<String>());}catch(_){}
   final candidates=<Map<String,dynamic>>[
     {'name':'CPU baseline'},
-    {'name':'Batched Q3 prefill','batched':true,'greedy':true,'cache':true},
-    {'name':'Batched Q3 tile 8','batched':true,'greedy':true,'cache':true,'wide':true},
-    {'name':'Batched decoder and encoder','batched':true,'greedy':true,'cache':true,'wide':true,'encoderBatch':true},
-    {'name':'Batched Q3 only','batched':true},
-    {'name':'Fused and cached','greedy':true,'cache':true},
+    {'name':'CPU F16 KV','kv':'f16'},
+    {'name':'CPU F16 native GQA/pruned FFN','kv':'f16','gqa':true,'prune':true},
+    {'name':'Packed Q3 + native GQA','kv':'f16','gqa':true,'prune':true,'batched':true,'wide':true},
+    {'name':'Packed Q3 + backlog combining','kv':'f16','gqa':true,'prune':true,'batched':true,'wide':true,'coalesce':true,'segment':6000},
+    {'name':'Vulkan encoder only','encoderGpu':true},
     if(exhaustive) ...[
-      {'name':'Vulkan audio encoder','encoderGpu':true},
+      {'name':'Batched Q3 prefill','batched':true,'greedy':true,'cache':true},
+      {'name':'Batched Q3 tile 8','batched':true,'greedy':true,'cache':true,'wide':true},
+      {'name':'Batched decoder and encoder','batched':true,'greedy':true,'cache':true,'wide':true,'encoderBatch':true},
+      {'name':'Batched Q3 only','batched':true},
+      {'name':'Fused and cached','greedy':true,'cache':true},
+      {'name':'Pruned FFN only','prune':true},
+      {'name':'Native GQA only','gqa':true},
+      {'name':'Exact audio caches','cache':true},
+      {'name':'Fused greedy','greedy':true},
+      {'name':'Backlog combining only','coalesce':true},
       for(final n in [1,2,4,8,16,999]) {'name':'Vulkan decoder $n','layers':n},
       for(final n in [2,4,8,16,999]) {'name':'Vulkan both $n','layers':n,'encoderGpu':true},
       for(final n in [2,3,4,6,8]) if(n<=Platform.numberOfProcessors)
-        {'name':'Batched Q3 $n threads','batched':true,'greedy':true,'cache':true,'threads':n},
-      for(final step in [320,400,600,1000]) for(final win in [8000,12000])
-        {'name':'Batched Q3 $step/$win','batched':true,'greedy':true,'cache':true,'step':step,'window':win},
+        {'name':'Packed Q3 $n threads','kv':'f16','gqa':true,'prune':true,'batched':true,'threads':n},
+      for(final step in [320,400,600,1000]) for(final win in [4000,6000,8000,12000])
+        {'name':'Packed Q3 $step/$win','kv':'f16','gqa':true,'prune':true,'batched':true,'step':step,'segment':win},
       {'name':'Batched Q3 parallel','batched':true,'greedy':true,'cache':true,'parallel':true},
-      {'name':'Exact audio caches','cache':true},
-      {'name':'Fused greedy','greedy':true},
     ],
   ];
   try {
@@ -329,15 +382,15 @@ Future<Map<String,dynamic>> selectIsolatedConfig(Map<String,dynamic> message,voi
       final response=await channel.invokeMethod<String>('calibrationTrial',jsonEncode({...wire,'config':config}));
       final data=jsonDecode(response!) as Map;
       if(data['error']!=null)throw StateError(data['error'] as String);
-      final measured=CalibrationResult((data['transcripts'] as List).cast<String>(),data['first'] as int,data['final'] as int);
+      final measured=CalibrationResult((data['transcripts'] as List).cast<String>(),data['first'] as int,data['final'] as int,computeMs:data['compute'] as int,peakBacklogMs:data['backlog'] as int);
       final counts=(data['counts'] as List).cast<num>();
       blocked.remove(name);
       if(i==0){baseline=measured;best=measured;}
       final valid=baseline!=null&&passesAccuracy(fixtures,baseline.transcripts,measured.transcripts);
-      final active=(config['batched']!=true||counts[14]>0)&&(config['greedy']!=true||counts[13]>0)&&(config['encoderBatch']!=true||counts[15]>0);
-      final faster=best!=null&&baseline!=null&&measured.score<best.score&&measured.firstCaptionMs<=baseline.firstCaptionMs&&measured.finalDelayMs<=baseline.finalDelayMs;
+      final active=(config['batched']!=true||counts[14]>0)&&(config['greedy']!=true||counts[13]>0)&&(config['encoderBatch']!=true||counts[15]>0)&&(config['prune']!=true||counts[16]>0)&&(config['gqa']!=true||counts[17]>0);
+      final faster=best!=null&&baseline!=null&&measured.score<best.score&&measured.improvesOn(baseline);
       if(i!=0&&valid&&active&&faster){winner=config;best=measured;}
-      report.add({'name':name,'accuracy':valid,'active':active,'first':measured.firstCaptionMs,'final':measured.finalDelayMs,'batched':counts[14],'greedy':counts[13],'encoderQ3':counts[15]});
+      report.add({'name':name,'accuracy':valid,'active':active,'first':measured.firstCaptionMs,'final':measured.finalDelayMs,'batched':counts[14],'greedy':counts[13],'encoderQ3':counts[15],'prune':counts[16],'gqa':counts[17],'compute':measured.computeMs,'backlog':measured.peakBacklogMs,'cer':List.generate(fixtures.length,(i)=>chineseErrors(fixtures[i].expected,measured.transcripts[i])/math.max(1,chineseCharacters(fixtures[i].expected).length))});
       progress('$name: accuracy ${valid?"pass":"fail"}, activation ${active?"pass":"fail"}, first ${measured.firstCaptionMs}ms, final ${measured.finalDelayMs}ms');
     }catch(e){
       report.add({'name':name,'status':'crash/timeout/error','detail':e.toString()});
@@ -345,7 +398,7 @@ Future<Map<String,dynamic>> selectIsolatedConfig(Map<String,dynamic> message,voi
       if(i==0)break;
     }finally{await journal.writeAsString(jsonEncode({'key':key,'blocked':blocked.toList()}),flush:true);}
   }
-  await File('$path.calibration-v52-report.json').writeAsString(jsonEncode(report),flush:true);
+  await File('$path.calibration-v53-report.json').writeAsString(jsonEncode(report),flush:true);
   if(baseline!=null&&report.length==candidates.length&&!report.any((r)=>r['status']=='deferred: severe thermal state'))await file.writeAsString(jsonEncode({'key':key,'config':winner,'time':DateTime.now().millisecondsSinceEpoch}),flush:true);
   return winner;
 }
@@ -436,7 +489,7 @@ void recognitionWorker(SendPort parent) async {
           liveConfig=config;callsWithoutActivation=0;
           final chosen=openOriginalConfig(message,config);
           alternative=chosen;
-          parent.send({'type':'ready','kind':1,'nnapi':false,'backend':'CrispASR ${config['name']} · isolated calibration','fastCadence':false,'stepMs':chosen.stepMs});
+          parent.send({'type':'ready','kind':1,'nnapi':false,'backend':'CrispASR ${config['name']} · isolated calibration','fastCadence':false,'stepMs':chosen.calibrationStepMs});
           continue;
         }
         if (alt.isNotEmpty) {
@@ -448,6 +501,9 @@ void recognitionWorker(SendPort parent) async {
         }
         final layers = message['layers'] as int? ?? 0;
         setNativeEnv('LIVECHINESE_Q3_BATCH_PREFILL','0');
+        setNativeEnv('LIVECHINESE_LAST_FFN','0');
+        setNativeEnv('LIVECHINESE_NATIVE_GQA','0');
+        setNativeEnv('LIVECHINESE_COALESCE_BACKLOG','0');
         setNativeEnv('LIVECHINESE_Q3_ENCODER_BATCH','0');
         setNativeEnv('LIVECHINESE_GPU_PREFIX','0');
         setNativeEnv('LIVECHINESE_CRISP_GREEDY','0');
@@ -522,8 +578,20 @@ void recognitionWorker(SendPort parent) async {
         for (final sample in pcm) { peak = math.max(peak, sample.abs()); }
         final speech = mean >= math.max(0.000004, noiseFloor * 4) || (peak >= 0.025 && mean >= 0.000001);
         if (!speech) noiseFloor = noiseFloor * 0.9 + mean * 0.1;
-        final beforeProfile=(alternative is CrispCaptionEngine||nativeStream!=null)?CrispProfile.snapshot():null;
-        if (alternative != null) {
+        final beforeProfile=(alternative is LiveCrispDriver||nativeStream!=null)?CrispProfile.snapshot():null;
+        if(alternative is LiveCrispDriver){
+          final driver=alternative as LiveCrispDriver;
+          parent.send({'type':'phase','run':run,'phase':'Original live inference'});
+          streamText=driver.feed(pcm);streamSamples+=n;
+          final after=CrispProfile.snapshot();
+          var detail=CrispProfile.report(beforeProfile,after);
+          if(liveConfig?['batched']==true&&beforeProfile!=null&&after!=null&&after[5]>beforeProfile[5]){
+            if(after[14]>beforeProfile[14])callsWithoutActivation=0;else callsWithoutActivation++;
+            if(callsWithoutActivation>=3)detail+=' · WARNING packed Q3 not executing';
+          }
+          parent.send({'type':'timing','run':run,'text':detail});
+          parent.send({'type':'cumulativeCaption','run':run,'text':streamText});
+        } else if (alternative != null) {
           if (streamSamples == 0 && !speech) {
             parent.send({'type':'processed','run':run,'bytes':data.length,'ms':watch.elapsedMilliseconds,'speech':false});
             continue;
@@ -1354,7 +1422,7 @@ class _LiveCaptionsState extends State<LiveCaptions> {
         if (_loadingModel) ...[
           const LinearProgressIndicator(),
           Text(_nativeTiming,style:const TextStyle(color:Colors.white70,fontSize:12)),
-          const Text('Calibration runs in a separate process, with a three-minute watchdog per trial. If loading stops responding, force-stop the app; your verified model remains saved.',style:TextStyle(color:Colors.white70,fontSize:12)),
+          const Text('Calibration runs in a separate process, with a five-minute watchdog per trial. If loading stops responding, force-stop the app; your verified model remains saved.',style:TextStyle(color:Colors.white70,fontSize:12)),
         ],
         if (_listening) ...[
           Text('Active: $_activeBackend · thermal $_thermal',style:const TextStyle(color:Colors.white70,fontSize:12)),
@@ -1377,6 +1445,13 @@ class _LiveCaptionsState extends State<LiveCaptions> {
             child: const Text('Backup model')),
           ElevatedButton(onPressed: _toggleMic,
             child: Text(_listening ? 'Stop listening' : '3. Start listening')),
+          TextButton(onPressed: () async {
+            try{final model=await _modelPath();final f=File('${model.path}.calibration-v53-report.json');
+              final report=await f.exists()?await f.readAsString():'No completed calibration report';
+              await Clipboard.setData(ClipboardData(text:'Active: $_activeBackend · thermal $_thermal\n$_nativeTiming\nLast decode: ${_decodeMs}ms · queued: ${_queuedBytes/32000}s\n$report'));
+              if(mounted)setState(()=>_status='Performance report copied');
+            }catch(e){if(mounted)setState(()=>_status='Cannot copy report: $e');}
+          },child:const Text('Copy performance report')),
           ElevatedButton(onPressed: _showOverlay,
             child: const Text('4. Show floating overlay')),
           ElevatedButton(onPressed: _hideOverlay,
