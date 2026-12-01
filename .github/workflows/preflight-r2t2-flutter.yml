@@ -1,0 +1,36 @@
+name: Independent v0.54 Flutter source preflight
+on:
+  push:
+    branches: [r2t2-v054-flutter-preflight]
+    paths:
+      - '.github/workflows/preflight-r2t2-flutter.yml'
+      - 'samsung-r2t2/lib/**'
+      - 'samsung-r2t2/test/**'
+      - 'samsung-r2t2/pubspec.yaml'
+permissions:
+  contents: read
+jobs:
+  flutter:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - name: Create the same Flutter project scaffold as the APK workflow
+        working-directory: samsung-r2t2
+        run: |
+          set -euo pipefail
+          flutter --version
+          flutter create --platforms=android --project-name=r2t2_live_chinese --org=org.livechinese .
+          rm -f test/widget_test.dart
+          flutter pub get
+      - name: Analyze source for static errors
+        working-directory: samsung-r2t2
+        run: flutter analyze --no-fatal-infos --no-fatal-warnings
+      - name: Run all actual project unit tests
+        if: ${{ always() }}
+        working-directory: samsung-r2t2
+        run: flutter test --reporter expanded
