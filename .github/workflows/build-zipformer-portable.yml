@@ -1,0 +1,105 @@
+name: Build portable offline Zipformer package
+on:
+  push:
+    branches:
+      - zipformer-portable-backup-20261201
+    paths:
+      - 'LiveChineseStream-A16/**'
+      - '.github/workflows/build-zipformer-portable.yml'
+  workflow_dispatch:
+
+jobs:
+  portable:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Prepare Android SDK
+        run: |
+          sdk='/usr/local/lib/android/sdk/cmdline-tools/latest/bin/sdkmanager'
+          yes | "$sdk" --licenses >/dev/null || true
+          "$sdk" 'platforms;android-35' 'build-tools;35.0.0'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+      - name: Fetch frozen Zipformer model files into APK assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          base='https://huggingface.co/csukuangfj/sherpa-onnx-streaming-zipformer-zh-int8-2025-06-30/resolve/main'
+          mkdir -p LiveChineseStream-A16/app/src/main/assets/model
+          cd LiveChineseStream-A16/app/src/main/assets/model
+          for f in encoder.int8.onnx decoder.onnx joiner.int8.onnx tokens.txt; do
+            curl --fail --location --retry 5 --retry-delay 3 -o "$f" "$base/$f"
+          done
+          test "$(wc -c < encoder.int8.onnx)" -gt 150000000
+          test "$(wc -c < decoder.onnx)" -gt 4000000
+          test "$(wc -c < joiner.int8.onnx)" -gt 700000
+          sha256sum encoder.int8.onnx decoder.onnx joiner.int8.onnx tokens.txt > model-file-sha256.txt
+      - name: Build ARM64 APK
+        working-directory: LiveChineseStream-A16
+        run: gradle --no-daemon --stacktrace assembleDebug
+      - name: Verify embedded model, native runtime and no internet permission
+        shell: bash
+        run: |
+          set -euo pipefail
+          apk='LiveChineseStream-A16/app/build/outputs/apk/debug/app-debug.apk'
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify "$apk"
+          unzip -t "$apk" | tail -2
+          for f in encoder.int8.onnx decoder.onnx joiner.int8.onnx tokens.txt; do
+            unzip -Z1 "$apk" | grep -Fx "assets/model/$f"
+          done
+          unzip -Z1 "$apk" | grep -Fx 'lib/arm64-v8a/libsherpa-onnx-jni.so'
+          if "$ANDROID_HOME/build-tools/35.0.0/aapt" dump permissions "$apk" | grep -q 'android.permission.INTERNET'; then
+            echo "FAIL: Unexpected internet permission"; exit 1
+          fi
+      - name: Assemble offline transfer ZIP
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p portable/LiveChineseOffline-Zipformer-Portable
+          cp LiveChineseStream-A16/app/build/outputs/apk/debug/app-debug.apk portable/LiveChineseOffline-Zipformer-Portable/LiveChineseOffline-Zipformer-Portable.apk
+          cp LiveChineseStream-A16/app/src/main/assets/model/model-file-sha256.txt portable/LiveChineseOffline-Zipformer-Portable/
+          cat > portable/LiveChineseOffline-Zipformer-Portable/READ-ME-FIRST.txt <<'EOF'
+          LIVE CHINESE OFFLINE ZIPFORMER - PORTABLE ANDROID BACKUP
+
+          This APK contains the complete streaming Mandarin Zipformer model and
+          native Android ARM64 inference runtime. No internet is required for
+          speech recognition or for installing it from this backup.
+
+          1. Keep the whole ZIP on a USB drive or computer.
+          2. Copy LiveChineseOffline-Zipformer-Portable.apk to a compatible
+             ARM64 Android device (Android 9 or newer).
+          3. Open the APK on the phone and approve installation from the chosen
+             file manager, if Android asks.
+          4. Open the app. Grant Microphone and Display over other apps.
+          5. In the app, tap Import settings to select the JSON backup you made
+             with Export settings on the original phone. The JSON file is NOT
+             generated automatically by this ZIP; export it on your old phone.
+          6. If you use Experimental Call Mode, re-enable its Accessibility
+             permission manually. It may not work during actual calls.
+          7. Test microphone and overlay on the new phone.
+
+          IMPORTANT:
+          - This ZIP alone cannot capture your private existing settings.
+          - The APK is self-contained, but a future Android version or different
+            hardware may be incompatible. There is no forever guarantee.
+          - Installing this debug-signed APK over another differently signed
+            Live Chinese APK can fail. Back up settings BEFORE uninstalling.
+          - Only install an APK whose source you trust.
+          - The model's benchmark accuracy and Samsung phone latency are not
+            guaranteed.
+          EOF
+          sha256sum portable/LiveChineseOffline-Zipformer-Portable/LiveChineseOffline-Zipformer-Portable.apk > portable/LiveChineseOffline-Zipformer-Portable/APK-SHA256.txt
+          (cd portable && zip -q -r LiveChineseOffline-Zipformer-Portable.zip LiveChineseOffline-Zipformer-Portable)
+          unzip -t portable/LiveChineseOffline-Zipformer-Portable.zip | tail -2
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LiveChineseOffline-Zipformer-Portable
+          path: portable/LiveChineseOffline-Zipformer-Portable.zip
+          if-no-files-found: error
+          retention-days: 90
