@@ -25,3 +25,8 @@ edit("crispasr_c_api.cpp","if(i>=7&&i<14)return lc_qwen3_decoder_stat(i-7);","if
 edit("qwen3_asr.cpp","if (!ctx->params.use_gpu && ctx->lc_prompt_dim == dim) {",
     """const char* gpu_prefix=std::getenv("LIVECHINESE_GPU_PREFIX");
     if ((!ctx->params.use_gpu || (gpu_prefix&&*gpu_prefix=='1')) && ctx->lc_prompt_dim == dim) {""")
+
+# Honor explicit placement for the separate audio tower.
+edit("qwen3_asr.cpp","    p.use_gpu = ctx->params.use_gpu;",
+    """    const char* encoder_gpu=std::getenv("LIVECHINESE_ENCODER_GPU");
+    p.use_gpu = ctx->params.use_gpu && (!encoder_gpu || *encoder_gpu!='0');""")

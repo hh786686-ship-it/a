@@ -67,7 +67,7 @@ int main(int argc,char**argv){
         const auto hits=lc_qwen3_greedy_calls()-before;
         std::cout<<"Fused vocabulary reductions executed: "<<hits<<"\n";
         std::cout<<"Batched Q3 prefill nodes executed: "<<lc_qwen3_decoder_stat(7)-batch_before<<"\n";
-        if(!hits||ordinary!=fused){std::cerr<<"Original decoder transcript parity failed or no fused calls\n";return 5;}
+        if(!hits||(lc_prefill::supported()&&lc_qwen3_decoder_stat(7)==batch_before)||ordinary!=fused){std::cerr<<"Original decoder transcript parity failed or no fused calls\n";return 5;}
         std::cout<<"PARITY "<<ordinary<<"\n";
     }
     return 0;

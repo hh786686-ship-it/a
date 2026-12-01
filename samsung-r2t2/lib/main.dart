@@ -161,7 +161,7 @@ Future<({CaptionEngine engine,String description})> chooseValidatedBackend(Map m
   bool budgetAvailable()=>exhaustive||!trialWatch.isRunning||trialWatch.elapsed<trialBudget;
   final fixtures=<CalibrationSample>[];
   final raw=(message['calibration'] as List).cast<Uint8List>();
-  const phrases=['你好，今天天气很好。','我们一起学习中文。'];
+  final phrases=(message['calibrationReferences'] as List).cast<String>();
   for(var i=0;i<raw.length;i++){
     final bytes=ByteData.sublistView(raw[i]);
     final pcm=Float32List(bytes.lengthInBytes~/2);
@@ -206,7 +206,10 @@ Future<({CaptionEngine engine,String description})> chooseValidatedBackend(Map m
     'CrispASR combined':()=>originalOpen(cache:true,greedy:true),
     'CrispASR batched prefill':()=>originalOpen(cache:true,greedy:true,batched:true),
     'CrispASR combined parallel':()=>originalOpen(cache:true,greedy:true,parallel:true),
+    'CrispASR batched parallel':()=>originalOpen(cache:true,greedy:true,parallel:true,batched:true),
     if(exhaustive) 'CrispASR Vulkan encoder':()=>originalOpen(encoderGpu:true),
+    if(exhaustive) for(final layers in [2,8,999])
+      'CrispASR Vulkan encoder + $layers decoder layers':()=>originalOpen(gpuLayers:layers,encoderGpu:true),
     if(exhaustive) for(final layers in [1,2,4,8,16,999])
       'CrispASR Vulkan $layers layers':()=>originalOpen(gpuLayers:layers),
     if(preloadAllowed) 'CrispASR mmap preload':()=>originalOpen(cache:true,greedy:true,preload:true),
@@ -244,7 +247,7 @@ Future<({CaptionEngine engine,String description})> chooseValidatedBackend(Map m
   final modelStat=await File(path).stat();
   final key=jsonEncode([q3Hash,modelStat.size,modelStat.modified.millisecondsSinceEpoch,
     Platform.operatingSystemVersion,threads,message['compact'],message['flash'],
-    message['alternativePath'],for(final f in raw)sha256.convert(f).toString()]);
+    message['alternativePath'],phrases,for(final f in raw)sha256.convert(f).toString()]);
   if(!exhaustive){
     try{
       final saved=jsonDecode(await cache.readAsString()) as Map;
@@ -295,6 +298,7 @@ Future<({CaptionEngine engine,String description})> chooseValidatedBackend(Map m
     }
   }catch(_){}
   var winner='CrispASR CPU', best=baseline;
+  var incompleteTrials=0;
   Future<void> evaluate(MapEntry<String,CaptionEngine Function()> entry) async {
     parent.send({'type':'phase','phase':'Calibrating ${entry.key}'});
     CaptionEngine? trial;
@@ -306,12 +310,12 @@ Future<({CaptionEngine engine,String description})> chooseValidatedBackend(Map m
         winner=entry.key;best=measured;
       }
       parent.send({'type':'timing','text':'${entry.key}: ${valid?"accuracy gate passed":"accuracy gate failed"}; first ${measured.firstCaptionMs}ms, final delay ${measured.finalDelayMs}ms'});
-    }catch(e){parent.send({'type':'timing','text':'${entry.key}: calibration failed: $e'});}
+    }catch(e){incompleteTrials++;parent.send({'type':'timing','text':'${entry.key}: calibration failed: $e'});}
     finally{trial?.close();}
   }
   final tested=<String>{...candidates.keys};
   final planned=exhaustive
-      ?candidates.entries.toList().skip(1).toList()
+      ?candidates.entries.where((e)=>e.key.startsWith('CrispASR')&&e.key!='CrispASR CPU').toList()
       :[MapEntry('CrispASR combined',candidates['CrispASR combined']!),MapEntry('CrispASR batched prefill',candidates['CrispASR batched prefill']!)];
   for(var i=0;i<planned.length&&budgetAvailable();i++){
     parent.send({'type':'timing','text':'Trial ${i+1}/${planned.length} · ${calibrationWatch.elapsed.inSeconds}s elapsed'});
@@ -330,6 +334,7 @@ Future<({CaptionEngine engine,String description})> chooseValidatedBackend(Map m
       'CrispASR combined'=>3,
       'CrispASR batched prefill'=>19,
       'CrispASR combined parallel'=>7,
+      'CrispASR batched parallel'=>23,
       'CrispASR mmap preload'=>11,
       _=>0,
     };
@@ -353,8 +358,8 @@ Future<({CaptionEngine engine,String description})> chooseValidatedBackend(Map m
   }
   try {
     final ready=candidates[winner]!();
-    try{await cache.writeAsString(jsonEncode({'key':key,'winner':winner,'time':DateTime.now().millisecondsSinceEpoch}),flush:true);}catch(_){}
-    return (engine:ready,description:'$winner · ${exhaustive?"exhaustive":"quick"} calibration · fixture first ${best.firstCaptionMs}ms · final delay ${best.finalDelayMs}ms');
+    if(incompleteTrials==0){try{await cache.writeAsString(jsonEncode({'key':key,'winner':winner,'time':DateTime.now().millisecondsSinceEpoch}),flush:true);}catch(_){}}
+    return (engine:ready,description:'$winner · ${exhaustive?"exhaustive":"quick"} calibration · fixture first ${best.firstCaptionMs}ms · final delay ${best.finalDelayMs}ms · $incompleteTrials incomplete trials');
   }catch(_){return (engine:baselineOpen(),description:'CrispASR CPU fallback');}
 }
 
@@ -688,6 +693,7 @@ class _LiveCaptionsState extends State<LiveCaptions> {
   bool _flashAttention = false;
   int _speechBytes = 0, _silentBytes = 0;
   String _nativeTiming = 'No decoded speech yet';
+  String _activeBackend = '';
   File? _loadMarker;
   bool _checkingRecovery = true;
 
@@ -1084,10 +1090,14 @@ class _LiveCaptionsState extends State<LiveCaptions> {
         catch(_){if(_alternative!='auto-exhaustive')rethrow;}
       }
       final calibration=<Uint8List>[];
+      final calibrationReferences=<String>[];
       if(_alternative=='auto-validated'||_alternative=='auto-exhaustive'){
-        for(final name in ['calibration1.pcm','calibration2.pcm']){
+        final manifest=jsonDecode(await rootBundle.loadString('assets/r2t2_metadata/calibration.json')) as List;
+        for(final item in manifest.cast<Map>()){
+          final name=item['file'] as String;
           final data=await rootBundle.load('assets/r2t2_metadata/$name');
           calibration.add(data.buffer.asUint8List(data.offsetInBytes,data.lengthInBytes));
+          calibrationReferences.add(item['expected'] as String);
         }
       }
       if (layers > 0 || _useOnnx || _alternative.isNotEmpty) await _loadMarker!.writeAsString('experimental', flush: true);
@@ -1096,7 +1106,7 @@ class _LiveCaptionsState extends State<LiveCaptions> {
       _updates!.listen((message) {
         if (message is SendPort) {
           _send = message;
-          _send!.send({'op': 'load', 'alternative': _alternative, 'alternativePath': alternativePath, 'calibration':calibration, 'path': model.path, 'layers': layers, 'threads': _cpuThreads, 'compact': _compactCache, 'cpuCache': _cpuCache, 'encoderGpu': _encoderGpu, 'outputGpu': _outputGpu, 'flash': _flashAttention, 'onnxPath': encoderPath?.path ?? '', 'nnapi': _useOnnx && _useNnapi});
+          _send!.send({'op': 'load', 'alternative': _alternative, 'alternativePath': alternativePath, 'calibration':calibration,'calibrationReferences':calibrationReferences, 'path': model.path, 'layers': layers, 'threads': _cpuThreads, 'compact': _compactCache, 'cpuCache': _cpuCache, 'encoderGpu': _encoderGpu, 'outputGpu': _outputGpu, 'flash': _flashAttention, 'onnxPath': encoderPath?.path ?? '', 'nnapi': _useOnnx && _useNnapi});
         } else if ((message == null || message is List) && mounted) {
           _micSub?.cancel();
           unawaited(_recorder.stop());
@@ -1109,6 +1119,7 @@ class _LiveCaptionsState extends State<LiveCaptions> {
             case 'ready':
               _fastCadence=message['fastCadence']==true;
               _captureStepMs=message['stepMs'] as int? ?? 800;
+              _activeBackend=(message['backend'] as String?)??(message['kind']==1?_alternative:layers>0?'CrispASR GPU $layers layers':'CrispASR CPU');
               unawaited(_clearLoadMarker());
               setState(() { _loadingModel = false; _loaded = true; _status = message['kind']==1 ? 'Alternative ${message['backend'] ?? _alternative} ready. Tap Start listening.' : _useOnnx ? (message['nnapi'] == true ? 'NNAPI provider enabled + CPU decoder. Actual hardware placement unverified.' : 'ONNX CPU encoder + GGUF decoder ready.') : (layers > 0 ? '$layers GPU layers requested. Tap Start listening.' : 'CPU mode ready. Tap Start listening.'); });
               break;
@@ -1264,7 +1275,7 @@ class _LiveCaptionsState extends State<LiveCaptions> {
         )),
         const SizedBox(height: 15),
         if (!_loaded && !_loadingModel && _updates == null && !_checkingRecovery)
-          DropdownButton<String>(dropdownColor: const Color(0xff243044), value: _alternative, style: const TextStyle(color: Colors.white), items: const [DropdownMenuItem(value:'',child:Text('CrispASR (default)')),DropdownMenuItem(value:'auto-validated',child:Text('Quick accuracy-gated calibration')),DropdownMenuItem(value:'auto-exhaustive',child:Text('Exhaustive calibration (may take many minutes)')),DropdownMenuItem(value:'cpu',child:Text('audio.cpp CPU (experimental)')),DropdownMenuItem(value:'vulkan',child:Text('audio.cpp Vulkan (experimental)')),DropdownMenuItem(value:'llama-cpu',child:Text('llama.cpp CPU (experimental)')),DropdownMenuItem(value:'llama-parallel',child:Text('llama.cpp split-thread parallel (experimental)')),DropdownMenuItem(value:'llama-pipeline',child:Text('llama.cpp continuous pipeline (experimental)')),DropdownMenuItem(value:'llama-sdot',child:Text('Packed Q3 SDOT (experimental)')),DropdownMenuItem(value:'llama-auto',child:Text('Auto-calibrate CPU/GPU (experimental)')),DropdownMenuItem(value:'llama-sampler',child:Text('Backend greedy sampling (experimental)')),DropdownMenuItem(value:'llama-fused',child:Text('Fused QKV and gate/up (experimental)')),DropdownMenuItem(value:'llama-mel',child:Text('Incremental mel (experimental)')),DropdownMenuItem(value:'llama-combined',child:Text('Combined adaptive streaming (experimental)')),DropdownMenuItem(value:'llama-packed',child:Text('Direct packed Q3 CPU (experimental)')),DropdownMenuItem(value:'llama-q3-vulkan',child:Text('Direct packed Q3 Vulkan (experimental)')),DropdownMenuItem(value:'llama-fused-stream',child:Text('Fused CPU streaming (experimental)')),DropdownMenuItem(value:'llama-repacked-stream',child:Text('Cache-aligned Q3 streaming (experimental)')),DropdownMenuItem(value:'llama-fused-repacked',child:Text('Combined fused/aligned CPU (experimental)')),DropdownMenuItem(value:'llama-vulkan-stream',child:Text('Combined packed Vulkan streaming (experimental)')),DropdownMenuItem(value:'llama-sdot-stream',child:Text('Combined SDOT streaming (experimental)')),DropdownMenuItem(value:'llama-speculative-stream',child:Text('Same-model verified speculation (experimental)')),DropdownMenuItem(value:'llama-resident-stream',child:Text('Adaptive GPU-resident streaming (experimental)')),DropdownMenuItem(value:'llama-projection-auto',child:Text('Measured per-projection placement (experimental)')),DropdownMenuItem(value:'llama-full-gpu',child:Text('Full native Vulkan decoder (experimental)')),DropdownMenuItem(value:'llama-fixed-cpu',child:Text('Fixed-KV CPU streaming (experimental)')),DropdownMenuItem(value:'llama-fixed-gpu',child:Text('Fixed-KV full Vulkan (experimental)')),DropdownMenuItem(value:'llama-native-ops',child:Text('Measured native operation placement (experimental)')),DropdownMenuItem(value:'llama-verified-prefix',child:Text('Verified transcript prefix (experimental)')),DropdownMenuItem(value:'llama-nnapi-direct',child:Text('Public NNAPI accelerator (experimental, driver risk)')),DropdownMenuItem(value:'llama-vulkan',child:Text('llama.cpp Vulkan 4 layers (experimental)')),DropdownMenuItem(value:'llama-onnx',child:Text('ONNX decoder projections (experimental)')),DropdownMenuItem(value:'llama-mnn',child:Text('MNN decoder projections (experimental)')),DropdownMenuItem(value:'llama-tvm',child:Text('TVM decoder projections (experimental)'))], onChanged: (_loaded || _loadingModel || _downloading || _transferring) ? null : (v) { if(v!=null) setState(() { _alternative=v; if(v.isNotEmpty) { _useQ3=true; _modelVerified=false; _useOnnx=false; _useNnapi=false; _gpuLayers=0; } }); }),
+          DropdownButton<String>(dropdownColor: const Color(0xff243044), value: _alternative, style: const TextStyle(color: Colors.white), items: const [DropdownMenuItem(value:'',child:Text('CrispASR (default)')),DropdownMenuItem(value:'auto-validated',child:Text('Quick accuracy-gated calibration')),DropdownMenuItem(value:'auto-exhaustive',child:Text('Exhaustive original-engine tuning (long)')),DropdownMenuItem(value:'cpu',child:Text('audio.cpp CPU (experimental)')),DropdownMenuItem(value:'vulkan',child:Text('audio.cpp Vulkan (experimental)')),DropdownMenuItem(value:'llama-cpu',child:Text('llama.cpp CPU (experimental)')),DropdownMenuItem(value:'llama-parallel',child:Text('llama.cpp split-thread parallel (experimental)')),DropdownMenuItem(value:'llama-pipeline',child:Text('llama.cpp continuous pipeline (experimental)')),DropdownMenuItem(value:'llama-sdot',child:Text('Packed Q3 SDOT (experimental)')),DropdownMenuItem(value:'llama-auto',child:Text('Auto-calibrate CPU/GPU (experimental)')),DropdownMenuItem(value:'llama-sampler',child:Text('Backend greedy sampling (experimental)')),DropdownMenuItem(value:'llama-fused',child:Text('Fused QKV and gate/up (experimental)')),DropdownMenuItem(value:'llama-mel',child:Text('Incremental mel (experimental)')),DropdownMenuItem(value:'llama-combined',child:Text('Combined adaptive streaming (experimental)')),DropdownMenuItem(value:'llama-packed',child:Text('Direct packed Q3 CPU (experimental)')),DropdownMenuItem(value:'llama-q3-vulkan',child:Text('Direct packed Q3 Vulkan (experimental)')),DropdownMenuItem(value:'llama-fused-stream',child:Text('Fused CPU streaming (experimental)')),DropdownMenuItem(value:'llama-repacked-stream',child:Text('Cache-aligned Q3 streaming (experimental)')),DropdownMenuItem(value:'llama-fused-repacked',child:Text('Combined fused/aligned CPU (experimental)')),DropdownMenuItem(value:'llama-vulkan-stream',child:Text('Combined packed Vulkan streaming (experimental)')),DropdownMenuItem(value:'llama-sdot-stream',child:Text('Combined SDOT streaming (experimental)')),DropdownMenuItem(value:'llama-speculative-stream',child:Text('Same-model verified speculation (experimental)')),DropdownMenuItem(value:'llama-resident-stream',child:Text('Adaptive GPU-resident streaming (experimental)')),DropdownMenuItem(value:'llama-projection-auto',child:Text('Measured per-projection placement (experimental)')),DropdownMenuItem(value:'llama-full-gpu',child:Text('Full native Vulkan decoder (experimental)')),DropdownMenuItem(value:'llama-fixed-cpu',child:Text('Fixed-KV CPU streaming (experimental)')),DropdownMenuItem(value:'llama-fixed-gpu',child:Text('Fixed-KV full Vulkan (experimental)')),DropdownMenuItem(value:'llama-native-ops',child:Text('Measured native operation placement (experimental)')),DropdownMenuItem(value:'llama-verified-prefix',child:Text('Verified transcript prefix (experimental)')),DropdownMenuItem(value:'llama-nnapi-direct',child:Text('Public NNAPI accelerator (experimental, driver risk)')),DropdownMenuItem(value:'llama-vulkan',child:Text('llama.cpp Vulkan 4 layers (experimental)')),DropdownMenuItem(value:'llama-onnx',child:Text('ONNX decoder projections (experimental)')),DropdownMenuItem(value:'llama-mnn',child:Text('MNN decoder projections (experimental)')),DropdownMenuItem(value:'llama-tvm',child:Text('TVM decoder projections (experimental)'))], onChanged: (_loaded || _loadingModel || _downloading || _transferring) ? null : (v) { if(v!=null) setState(() { _alternative=v; if(v.isNotEmpty) { _useQ3=true; _modelVerified=false; _useOnnx=false; _useNnapi=false; _gpuLayers=0; } }); }),
           SwitchListTile(title: const Text('Use smaller Q3 model (off = original Q4)', style: TextStyle(color: Colors.white)), value: _useQ3, onChanged: (_loaded || _loadingModel || _downloading || _transferring || _checkingRecovery) ? null : (v) => setState(() { _useQ3 = v; _modelVerified = false; _progress = 0; _status = 'Model changed. Download or load the selected model.'; })),
           DropdownButton<int>(dropdownColor: const Color(0xff243044), value: _gpuLayers, style: const TextStyle(color: Colors.white), items: const [DropdownMenuItem(value: 0, child: Text('CPU only')), DropdownMenuItem(value: 1, child: Text('GPU 1 layer')), DropdownMenuItem(value: 2, child: Text('GPU 2 layers (default)')), DropdownMenuItem(value: 3, child: Text('GPU 3 layers')), DropdownMenuItem(value: 4, child: Text('GPU 4 layers')), DropdownMenuItem(value: 6, child: Text('GPU 6 layers')), DropdownMenuItem(value: 8, child: Text('GPU 8 layers')), DropdownMenuItem(value: 12, child: Text('GPU 12 layers')), DropdownMenuItem(value: 16, child: Text('GPU 16 layers'))], onChanged: (v) { if (v != null) setState(() => _gpuLayers = v); }),
         if (!_loaded && !_loadingModel && _updates == null && !_checkingRecovery) ...[
@@ -1285,6 +1296,7 @@ class _LiveCaptionsState extends State<LiveCaptions> {
           const Text('Quick calibration allows up to 120 seconds per fixture set; native operations cannot be interrupted. If loading stops responding, force-stop the app; your verified model remains saved.',style:TextStyle(color:Colors.white70,fontSize:12)),
         ],
         if (_listening) ...[
+          Text('Active: $_activeBackend',style:const TextStyle(color:Colors.white70,fontSize:12)),
           LinearProgressIndicator(value: (_micLevel * 8).clamp(0.0, 1.0).toDouble()),
           Text('$_nativeTiming · speech ${(_speechBytes / 32000).toStringAsFixed(1)}s · silence ${(_silentBytes / 32000).toStringAsFixed(1)}s', style: const TextStyle(color: Colors.white70, fontSize: 12)),
           Text('Inference: $_decodePhase · ${_decodeStart == null ? 0 : DateTime.now().difference(_decodeStart!).inSeconds}s running · queue ${(_queuedBytes / 32000).toStringAsFixed(1)}s', style: const TextStyle(color: Colors.white, fontSize: 13)),

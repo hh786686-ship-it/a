@@ -1,5 +1,6 @@
 name: Validate and profile original CrispASR decoder
 on:
+  workflow_call:
   workflow_dispatch:
     inputs:
       pgo:

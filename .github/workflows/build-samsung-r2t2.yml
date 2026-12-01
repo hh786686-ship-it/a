@@ -9,6 +9,8 @@ on:
       - 'samsung-r2t2/pubspec.yaml'
       - 'samsung-r2t2/android_overrides/**'
       - 'samsung-r2t2/scripts/prepare_android_libs.py'
+      - 'samsung-r2t2/scripts/prepare_calibration_speech.py'
+      - '.github/workflows/validate-r2t2-crisp-original.yml'
       - 'samsung-r2t2/scripts/tune_qwen3.py'
       - 'samsung-r2t2/scripts/patch_crisp_greedy.py'
       - 'samsung-r2t2/scripts/patch_crisp_profile.py'
@@ -45,7 +47,12 @@ concurrency:
 permissions:
   contents: write
 jobs:
+  original_validation:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/validate-r2t2-crisp-original.yml
   apk:
+    needs: original_validation
     runs-on: ubuntu-latest
     timeout-minutes: 150
     steps:
@@ -96,13 +103,8 @@ jobs:
           python3 scripts/prepare_android_libs.py
           sudo apt-get update
           sudo apt-get install -y glslc glslang-tools spirv-tools libvulkan-dev spirv-headers espeak-ng ffmpeg
-          # Tiny synthetic Mandarin calibration audio, not an additional ASR model.
-          espeak-ng -v cmn -w /tmp/calibration1.wav '你好，今天天气很好。'
-          espeak-ng -v cmn -w /tmp/calibration2.wav '我们一起学习中文。'
-          for n in 1 2; do
-            ffmpeg -v error -y -i "/tmp/calibration$n.wav" -ar 16000 -ac 1 -f s16le "assets/r2t2_metadata/calibration$n.pcm"
-            test -s "assets/r2t2_metadata/calibration$n.pcm"
-          done
+          # Short, licensed recorded Mandarin evaluation fixtures; no new model.
+          python3 scripts/prepare_calibration_speech.py
           git clone --depth 1 --branch v0.8.55 --recurse-submodules --shallow-submodules https://github.com/CrispStrobe/CrispASR.git /tmp/crispasr-vulkan
           # Pin Android ORT runtime and C API header to the same version.
           curl -fL --retry 3 https://repo.maven.apache.org/maven2/com/microsoft/onnxruntime/onnxruntime-android/1.22.0/onnxruntime-android-1.22.0.aar -o /tmp/lc-ort.aar
