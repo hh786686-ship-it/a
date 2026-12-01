@@ -122,12 +122,41 @@ class CrispProfile {
   }
 }
 
+/// Optional public Android performance hint for the actual native caller.
+class MobilePerformanceHint {
+  ffi.Pointer<ffi.Void> _session=ffi.nullptr;
+  int _tid=-1;
+  bool _unavailable=false;
+  void Function(ffi.Pointer<ffi.Void>)? _close;
+  int Function(ffi.Pointer<ffi.Void>,int)? _report;
+  void begin(int targetMs){
+    if(!Platform.isAndroid||_unavailable)return;
+    try{
+      final tid=ffi.DynamicLibrary.open('libc.so').lookupFunction<ffi.Int32 Function(),int Function()>('gettid')();
+      if(tid==_tid&&_session!=ffi.nullptr)return;
+      close();
+      final lib=ffi.DynamicLibrary.open('libandroid.so');
+      final manager=lib.lookupFunction<ffi.Pointer<ffi.Void> Function(),ffi.Pointer<ffi.Void> Function()>('APerformanceHint_getManager')();
+      if(manager==ffi.nullptr){_unavailable=true;return;}
+      final create=lib.lookupFunction<ffi.Pointer<ffi.Void> Function(ffi.Pointer<ffi.Void>,ffi.Pointer<ffi.Int32>,ffi.UintPtr,ffi.Int64),ffi.Pointer<ffi.Void> Function(ffi.Pointer<ffi.Void>,ffi.Pointer<ffi.Int32>,int,int)>('APerformanceHint_createSession');
+      _close=lib.lookupFunction<ffi.Void Function(ffi.Pointer<ffi.Void>),void Function(ffi.Pointer<ffi.Void>)>('APerformanceHint_closeSession');
+      _report=lib.lookupFunction<ffi.Int32 Function(ffi.Pointer<ffi.Void>,ffi.Int64),int Function(ffi.Pointer<ffi.Void>,int)>('APerformanceHint_reportActualWorkDuration');
+      final ids=calloc<ffi.Int32>();ids.value=tid;
+      try{_session=create(manager,ids,1,targetMs*1000000);_tid=tid;}finally{calloc.free(ids);}
+      if(_session==ffi.nullptr)_unavailable=true;
+    }catch(_){_unavailable=true;close();}
+  }
+  void report(int micros){if(_session!=ffi.nullptr&&micros>0){try{_report?.call(_session,micros*1000);}catch(_){}}}
+  void close(){if(_session!=ffi.nullptr){try{_close?.call(_session);}catch(_){} _session=ffi.nullptr;}_tid=-1;}
+}
+
 /// Original recognizer adapter for measured baseline and safe fallback.
 class CrispCaptionEngine implements CaptionEngine,CalibrationCadence {
   final CrispasrSession session;
   StreamingSession? _stream;
   String _text='';
   final counts=List<double>.filled(15,0);
+  final _hint=MobilePerformanceHint();
   void _collect(List<double>? before){final after=CrispProfile.snapshot();if(before==null||after==null)return;for(var i=0;i<15;i++)counts[i]+=math.max(0.0,after[i]-before[i]);}
   final int stepMs,lengthMs;
   @override
@@ -141,21 +170,23 @@ class CrispCaptionEngine implements CaptionEngine,CalibrationCadence {
   @override
   String feed(Float32List pcm){
     final before=CrispProfile.snapshot();
+    final watch=Stopwatch()..start();_hint.begin(stepMs);
     final update=_stream!.feed(pcm);
-    _collect(before);
+    _hint.report(watch.elapsedMicroseconds);_collect(before);
     if(update!=null)_text=update.text;
     return _text;
   }
   @override
   String finish(){
     final before=CrispProfile.snapshot();
+    final watch=Stopwatch()..start();_hint.begin(stepMs);
     final update=_stream!.flush();
-    _collect(before);
+    _hint.report(watch.elapsedMicroseconds);_collect(before);
     if(update!=null)_text=update.text;
     _stream!.close();_stream=null;return _text;
   }
   @override
-  void close(){_stream?.close();_stream=null;session.close();}
+  void close(){_hint.close();_stream?.close();_stream=null;session.close();}
 }
 
 CrispCaptionEngine openOriginal(Map message,{int step=800,int window=12000,int? nThreads,bool cache=false,bool greedy=false,bool preload=false,bool parallel=false,int gpuLayers=0,bool encoderGpu=false,bool batched=false,bool wide=false}){
@@ -216,7 +247,14 @@ Future<void> calibrationEntrypoint() async {
       await Future<void>.delayed(const Duration(minutes:5));return;
     }
     if(request['probe']=='ok'){await channel.invokeMethod('complete',jsonEncode({'probe':'ok'}));return;}
-    request['calibration']=(request['calibration'] as List).map((e)=>base64Decode(e as String)).toList();
+    final manifest=jsonDecode(await rootBundle.loadString('assets/r2t2_metadata/calibration.json')) as List;
+    request['calibration']=<Uint8List>[];
+    request['calibrationReferences']=<String>[];
+    for(final item in manifest.cast<Map>()){
+      final data=await rootBundle.load('assets/r2t2_metadata/${item['file']}');
+      (request['calibration'] as List).add(data.buffer.asUint8List(data.offsetInBytes,data.lengthInBytes));
+      (request['calibrationReferences'] as List).add(item['expected'] as String);
+    }
     final fixtures=calibrationFixtures(request);
     final engine=openOriginalConfig(request,request['config'] as Map);
     try{
@@ -269,13 +307,17 @@ Future<Map<String,dynamic>> selectIsolatedConfig(Map<String,dynamic> message,voi
     }
   }catch(_){}
   final wire=Map<String,dynamic>.from(message);
-  wire['calibration']=(message['calibration'] as List).cast<Uint8List>().map(base64Encode).toList();
+  wire.remove('calibration');wire.remove('calibrationReferences');
   CalibrationResult? baseline,best;
   Map<String,dynamic> winner=candidates.first;
   final report=<Map<String,dynamic>>[];
   for(var i=0;i<candidates.length;i++){
     final config=candidates[i],name=config['name'] as String;
     if(blocked.contains(name)&&i!=0){report.add({'name':name,'status':'previous crash/timeout'});continue;}
+    if(config['encoderGpu']==true||config['layers']!=null){
+      final thermal=await channel.invokeMethod<int>('thermalStatus')??-1;
+      if(thermal>=3){report.add({'name':name,'status':'deferred: severe thermal state'});continue;}
+    }
     progress('Trial ${i+1}/${candidates.length}: $name');
     // Persist in-flight candidate so a whole-app kill or reboot does not
     // automatically retry the same unsafe driver configuration.
@@ -302,7 +344,7 @@ Future<Map<String,dynamic>> selectIsolatedConfig(Map<String,dynamic> message,voi
     }finally{await journal.writeAsString(jsonEncode({'key':key,'blocked':blocked.toList()}),flush:true);}
   }
   await File('$path.calibration-v52-report.json').writeAsString(jsonEncode(report),flush:true);
-  if(baseline!=null&&report.length==candidates.length)await file.writeAsString(jsonEncode({'key':key,'config':winner,'time':DateTime.now().millisecondsSinceEpoch}),flush:true);
+  if(baseline!=null&&report.length==candidates.length&&!report.any((r)=>r['status']=='deferred: severe thermal state'))await file.writeAsString(jsonEncode({'key':key,'config':winner,'time':DateTime.now().millisecondsSinceEpoch}),flush:true);
   return winner;
 }
 
@@ -313,6 +355,16 @@ Future<void> liveRecognitionEntrypoint() async {
   WidgetsFlutterBinding.ensureInitialized();
   const channel=MethodChannel('livechinese/recognition');
   final request=jsonDecode((await channel.invokeMethod<String>('request'))!) as Map;
+  if(request['probe']=='live'){
+    channel.setMethodCallHandler((call) async {
+      if(call.method!='command')return;
+      final cmd=jsonDecode(call.arguments as String) as Map;
+      if(cmd['op']=='probeCrash'){ffi.DynamicLibrary.open('libc.so').lookupFunction<ffi.Void Function(),void Function()>('abort')();}
+      if(cmd['op']=='probeEcho')await channel.invokeMethod('event',jsonEncode({'type':'processed','bytes':cmd['bytes']}));
+      // probeHang deliberately gives no acknowledgement.
+    });
+    await channel.invokeMethod('event',jsonEncode({'type':'ready'}));return;
+  }
   final updates=ReceivePort();
   SendPort? worker;
   channel.setMethodCallHandler((call) async {

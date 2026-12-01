@@ -373,9 +373,10 @@ jobs:
             adb shell am force-stop org.livechinese.r2t2_live_chinese
             adb logcat -c
             adb shell am start -W -n org.livechinese.r2t2_live_chinese/.MainActivity --ez lc_calibration_ci true
-            for i in $(seq 1 90); do adb logcat -d -s LC_CALIBRATION_CI:I > /tmp/lc-calibration-ci.log; if grep -q 'PASS all isolated trials' /tmp/lc-calibration-ci.log; then break; fi; if grep -q 'FAIL' /tmp/lc-calibration-ci.log; then cat /tmp/lc-calibration-ci.log; exit 1; fi; sleep 2; done
+            for i in $(seq 1 90); do adb logcat -d -s LC_CALIBRATION_CI:I > /tmp/lc-calibration-ci.log; if grep -q 'PASS all live isolation trials' /tmp/lc-calibration-ci.log; then break; fi; if grep -q 'FAIL' /tmp/lc-calibration-ci.log; then cat /tmp/lc-calibration-ci.log; exit 1; fi; sleep 2; done
             cat /tmp/lc-calibration-ci.log
             grep 'PASS all isolated trials' /tmp/lc-calibration-ci.log
+            grep 'PASS all live isolation trials' /tmp/lc-calibration-ci.log
             adb shell pidof org.livechinese.r2t2_live_chinese
       - name: Publish APK as a GitHub release (no artifact quota)
         working-directory: samsung-r2t2

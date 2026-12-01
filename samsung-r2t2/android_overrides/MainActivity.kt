@@ -120,7 +120,7 @@ class MainActivity : FlutterActivity() {
         }
         timeout = Runnable { finish(null, "Calibration trial timed out") }
         val probe = try { org.json.JSONObject(request).optString("probe") } catch (_: Exception) { "" }
-        handler.postDelayed(timeout, if (probe == "hang") 10000L else 180000L)
+        handler.postDelayed(timeout, if (probe == "hang") 10000L else 300000L)
         try {
             bound = bindService(Intent(this, CalibrationService::class.java), connection, Context.BIND_AUTO_CREATE)
             if (!bound) finish(null, "Cannot start calibration process")
@@ -131,6 +131,8 @@ class MainActivity : FlutterActivity() {
     private var livePid = 0
     private val liveHandler = Handler(Looper.getMainLooper())
     private var liveDeadline: Runnable? = null
+    private var ciLiveEvent: ((String)->Unit)? = null
+    private var ciLiveLost: ((String)->Unit)? = null
     private fun closeLive() {
         liveDeadline?.let { liveHandler.removeCallbacks(it) }
         liveDeadline = null
@@ -148,6 +150,7 @@ class MainActivity : FlutterActivity() {
         liveDeadline = Runnable {
             closeLive()
             channel.invokeMethod("recognitionLost", "Native recognition watchdog expired")
+            ciLiveLost?.invoke("timeout")
         }
         liveHandler.postDelayed(liveDeadline!!, milliseconds)
     }
@@ -158,6 +161,7 @@ class MainActivity : FlutterActivity() {
             if (liveConnection !== conn) return
             closeLive()
             channel.invokeMethod("recognitionLost", reason)
+            ciLiveLost?.invoke(reason)
         }
         val reply = Messenger(Handler(Looper.getMainLooper()) { msg ->
             if (liveConnection === conn) {
@@ -170,7 +174,7 @@ class MainActivity : FlutterActivity() {
                         liveDeadline = null
                     }
                     if (kind == "workerExit") lost("Recognition worker exited")
-                    else channel.invokeMethod("recognitionEvent",event)
+                    else { channel.invokeMethod("recognitionEvent",event); ciLiveEvent?.invoke(event) }
                 }
             }
             true
@@ -206,7 +210,7 @@ class MainActivity : FlutterActivity() {
             val msg = Message.obtain(null,4)
             msg.data.putString("command",command)
             remote.send(msg)
-            liveWatchdog(channel,90000)
+            liveWatchdog(channel,if (command.contains("probeHang")) 10000L else 90000L)
             result.success(null)
         } catch (e: Exception) { closeLive();result.error("LIVE",e.toString(),null) }
     }
@@ -223,6 +227,36 @@ class MainActivity : FlutterActivity() {
                 val probes = listOf("ok", "crash", "ok", "hang", "ok")
                 if (index == probes.size) {
                     android.util.Log.i(tag, "PASS all isolated trials")
+                    val testReply = object : MethodChannel.Result {
+                        override fun success(value: Any?) {}
+                        override fun error(code:String,message:String?,details:Any?) { android.util.Log.e(tag,"FAIL live: $message") }
+                        override fun notImplemented() { android.util.Log.e(tag,"FAIL live not implemented") }
+                    }
+                    fun liveSequence(stage: Int) {
+                        if(stage==3){
+                            closeLive();ciLiveEvent=null;ciLiveLost=null
+                            android.util.Log.i(tag,"PASS all live isolation trials")
+                            return
+                        }
+                        ciLiveEvent={ event ->
+                            val kind=org.json.JSONObject(event).optString("type")
+                            if(kind=="ready"){
+                                val command=if(stage==0)"probeCrash" else if(stage==1)"probeHang" else "probeEcho"
+                                sendLive(org.json.JSONObject().put("op",command).put("bytes",256).toString(),channel,testReply)
+                            } else if(kind=="processed"&&stage==2&&org.json.JSONObject(event).optInt("bytes")==256){
+                                android.util.Log.i(tag,"PASS live audio IPC recovery")
+                                liveSequence(3)
+                            }
+                        }
+                        ciLiveLost={ reason ->
+                            if((stage==0&&reason.contains("exited"))||(stage==1&&reason=="timeout")){
+                                android.util.Log.i(tag,"PASS live failure $stage")
+                                liveHandler.postDelayed({liveSequence(stage+1)},1500)
+                            } else android.util.Log.e(tag,"FAIL live stage $stage: $reason")
+                        }
+                        startLive(org.json.JSONObject().put("probe","live").toString(),channel,testReply)
+                    }
+                    liveSequence(0)
                     return
                 }
                 val probe = probes[index]
