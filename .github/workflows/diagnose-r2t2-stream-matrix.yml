@@ -1,0 +1,54 @@
+name: Independent R2T2 streaming regression matrix
+on:
+  push:
+    branches: [r2t2-stream-performance-matrix]
+    paths:
+      - 'samsung-r2t2/scripts/benchmark_stream_matrix.py'
+      - 'samsung-r2t2/native_llama/test_crisp_stream_abi.cpp'
+      - '.github/workflows/diagnose-r2t2-stream-matrix.yml'
+permissions:
+  contents: read
+jobs:
+  matrix:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare original model and audio
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-18 llvm-18 ninja-build espeak-ng ffmpeg
+          git clone --depth 1 --branch v0.8.55 --recurse-submodules --shallow-submodules https://github.com/CrispStrobe/CrispASR.git /tmp/crisp
+          python3 samsung-r2t2/scripts/tune_qwen3.py /tmp/crisp
+          python3 samsung-r2t2/scripts/patch_crisp_greedy.py /tmp/crisp
+          python3 samsung-r2t2/scripts/patch_crisp_profile.py /tmp/crisp
+          cp samsung-r2t2/native_llama/crisp_q3_prefill.h /tmp/crisp/src/core/lc_q3_prefill.h
+          mkdir -p /tmp/crisp/crisp_audio/src/core
+          cp samsung-r2t2/native_llama/crisp_q3_prefill.h /tmp/crisp/crisp_audio/src/core/lc_q3_prefill.h
+          python3 samsung-r2t2/scripts/patch_crisp_prefill.py /tmp/crisp
+          python3 samsung-r2t2/scripts/patch_crisp_stream_efficiency.py /tmp/crisp
+          python3 samsung-r2t2/scripts/patch_incremental_mel.py /tmp/crisp
+          python3 samsung-r2t2/scripts/patch_acoustic_graph_cache.py /tmp/crisp
+          python3 samsung-r2t2/scripts/patch_incremental_conv.py /tmp/crisp
+          python3 samsung-r2t2/scripts/patch_fft_twiddles.py /tmp/crisp
+          python3 samsung-r2t2/scripts/patch_simd_mel.py /tmp/crisp
+          cp samsung-r2t2/native_llama/test_crisp_greedy.cpp /tmp/crisp/lc_greedy_test.cpp
+          cp samsung-r2t2/native_llama/test_crisp_stream_abi.cpp /tmp/crisp/lc_stream_abi_test.cpp
+          printf '\nadd_executable(lc_stream_abi_test lc_stream_abi_test.cpp)\ntarget_include_directories(lc_stream_abi_test PRIVATE include)\ntarget_link_libraries(lc_stream_abi_test PRIVATE crispasr-lib)\n' >> /tmp/crisp/CMakeLists.txt
+          printf '\nadd_executable(lc_greedy_test lc_greedy_test.cpp)\ntarget_link_libraries(lc_greedy_test PRIVATE qwen3_asr)\n' >> /tmp/crisp/CMakeLists.txt
+          curl -fL --retry 3 https://github.com/hh786686-ship-it/a/releases/download/samsung-r2t2-a16-v0.24.0/confucius4-r2t2-q3_k.gguf -o /tmp/original.gguf
+          echo '95f7fb5d4d2d52abbfbb86157a7cbdff0ac58be4c983a3fb40c89fbe0fcf86cb  /tmp/original.gguf' | sha256sum -c -
+          espeak-ng -v cmn -w /tmp/one.wav '你好，今天天气很好。'
+          espeak-ng -v cmn -w /tmp/two.wav '我们一起学习中文。明天早上见。'
+          for n in one two; do ffmpeg -v error -i /tmp/$n.wav -ar 16000 -ac 1 -f f32le /tmp/$n.pcm; done
+      - name: Build actual streaming C ABI probe
+        run: |
+          set -euo pipefail
+          cmake -S /tmp/crisp -B /tmp/crisp/build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang-18 -DCMAKE_CXX_COMPILER=clang++-18 -DBUILD_SHARED_LIBS=OFF -DCRISPASR_BUILD_TESTS=OFF -DCRISPASR_BUILD_EXAMPLES=OFF -DCRISPASR_BUILD_SERVER=OFF -DGGML_VULKAN=OFF -DGGML_CPU_REPACK=OFF
+          cmake --build /tmp/crisp/build --target lc_stream_abi_test -j 2
+      - name: Compare individual and combined streaming candidates
+        run: |
+          set -euo pipefail
+          stream=$(find /tmp/crisp/build -name lc_stream_abi_test -type f -perm -u+x | head -1)
+          test -x "$stream"
+          python3 samsung-r2t2/scripts/benchmark_stream_matrix.py --model /tmp/original.gguf --stream-probe "$stream"
