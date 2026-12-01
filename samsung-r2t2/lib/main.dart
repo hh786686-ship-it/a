@@ -205,6 +205,9 @@ Future<void> calibrationEntrypoint() async {
       ffi.DynamicLibrary.open('libc.so').lookupFunction<ffi.Void Function(),void Function()>('abort')();
       return;
     }
+    if(request['probe']=='hang'){
+      await Future<void>.delayed(const Duration(minutes:5));return;
+    }
     if(request['probe']=='ok'){await channel.invokeMethod('complete',jsonEncode({'probe':'ok'}));return;}
     request['calibration']=(request['calibration'] as List).map((e)=>base64Decode(e as String)).toList();
     final fixtures=calibrationFixtures(request);
@@ -281,7 +284,7 @@ Future<Map<String,dynamic>> selectIsolatedConfig(Map<String,dynamic> message,voi
       blocked.remove(name);
       if(i==0){baseline=measured;best=measured;}
       final valid=baseline!=null&&passesAccuracy(fixtures,baseline.transcripts,measured.transcripts);
-      final active=config['batched']!=true||counts[14]>0;
+      final active=(config['batched']!=true||counts[14]>0)&&(config['greedy']!=true||counts[13]>0);
       final faster=best!=null&&measured.score<best.score&&measured.firstCaptionMs<=baseline!.firstCaptionMs;
       if(i!=0&&valid&&active&&faster){winner=config;best=measured;}
       report.add({'name':name,'accuracy':valid,'active':active,'first':measured.firstCaptionMs,'final':measured.finalDelayMs,'batched':counts[14],'greedy':counts[13]});
@@ -293,7 +296,7 @@ Future<Map<String,dynamic>> selectIsolatedConfig(Map<String,dynamic> message,voi
     }finally{await journal.writeAsString(jsonEncode({'key':key,'blocked':blocked.toList()}),flush:true);}
   }
   await File('$path.calibration-v52-report.json').writeAsString(jsonEncode(report),flush:true);
-  if(baseline!=null)await file.writeAsString(jsonEncode({'key':key,'config':winner,'time':DateTime.now().millisecondsSinceEpoch}),flush:true);
+  if(baseline!=null&&report.length==candidates.length)await file.writeAsString(jsonEncode({'key':key,'config':winner,'time':DateTime.now().millisecondsSinceEpoch}),flush:true);
   return winner;
 }
 

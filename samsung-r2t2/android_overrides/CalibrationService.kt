@@ -17,6 +17,9 @@ class CalibrationService : Service() {
         val reply = msg.replyTo
         val request = msg.data.getString("request") ?: ""
         try {
+            val ready = Message.obtain(null, 3)
+            ready.data.putInt("pid", android.os.Process.myPid())
+            reply.send(ready)
             val loader = FlutterInjector.instance().flutterLoader()
             loader.startInitialization(applicationContext)
             loader.ensureInitializationComplete(applicationContext, null)

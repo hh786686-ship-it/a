@@ -83,12 +83,16 @@ class MainActivity : FlutterActivity() {
         val handler = Handler(Looper.getMainLooper())
         var finished = false
         var bound = false
+        var trialPid = 0
         lateinit var connection: ServiceConnection
         lateinit var timeout: Runnable
         fun finish(value: String?, error: String?) {
             if (finished) return
             finished = true
             handler.removeCallbacks(timeout)
+            if (trialPid > 0 && trialPid != android.os.Process.myPid()) {
+                try { android.os.Process.killProcess(trialPid) } catch (_: Exception) {}
+            }
             if (bound) { try { unbindService(connection) } catch (_: Exception) {} }
             // Allow the previous bound service to exit before starting another.
             handler.postDelayed({
@@ -97,6 +101,7 @@ class MainActivity : FlutterActivity() {
             }, 1000)
         }
         val reply = Messenger(Handler(Looper.getMainLooper()) { msg ->
+            if (msg.what == 3) trialPid = msg.data.getInt("pid")
             if (msg.what == 2) finish(msg.data.getString("result"), msg.data.getString("error"))
             true
         })
@@ -114,7 +119,8 @@ class MainActivity : FlutterActivity() {
             override fun onNullBinding(name: ComponentName) { finish(null, "Native trial unavailable") }
         }
         timeout = Runnable { finish(null, "Calibration trial timed out") }
-        handler.postDelayed(timeout, 180000)
+        val probe = try { org.json.JSONObject(request).optString("probe") } catch (_: Exception) { "" }
+        handler.postDelayed(timeout, if (probe == "hang") 10000L else 180000L)
         try {
             bound = bindService(Intent(this, CalibrationService::class.java), connection, Context.BIND_AUTO_CREATE)
             if (!bound) finish(null, "Cannot start calibration process")
@@ -125,6 +131,37 @@ class MainActivity : FlutterActivity() {
         super.configureFlutterEngine(flutterEngine)
         val channel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, channelName)
         SubtitleOverlayService.onDismiss = { channel.invokeMethod("overlayDismissed", null) }
+        if (intent.getBooleanExtra("lc_calibration_ci", false)) {
+            // No recognition model needed: exercise the actual release service,
+            // native SIGABRT, hard timeout, and a subsequent successful trial.
+            val tag = "LC_CALIBRATION_CI"
+            fun sequence(index: Int) {
+                val probes = listOf("ok", "crash", "ok", "hang", "ok")
+                if (index == probes.size) {
+                    android.util.Log.i(tag, "PASS all isolated trials")
+                    return
+                }
+                val probe = probes[index]
+                runCalibration(org.json.JSONObject().put("probe", probe).toString(), object : MethodChannel.Result {
+                    override fun success(value: Any?) {
+                        if (probe == "ok" && (value as? String)?.contains("\"probe\":\"ok\"") == true) {
+                            android.util.Log.i(tag, "PASS step $index $probe")
+                            sequence(index + 1)
+                        } else android.util.Log.e(tag, "FAIL unexpected success $index $probe")
+                    }
+                    override fun error(code: String, message: String?, details: Any?) {
+                        val expected = (probe == "crash" && message?.contains("exited") == true) ||
+                            (probe == "hang" && message?.contains("timed out") == true)
+                        if (expected) {
+                            android.util.Log.i(tag, "PASS step $index $probe")
+                            sequence(index + 1)
+                        } else android.util.Log.e(tag, "FAIL step $index $probe: $message")
+                    }
+                    override fun notImplemented() { android.util.Log.e(tag, "FAIL not implemented") }
+                })
+            }
+            Handler(Looper.getMainLooper()).postDelayed({ sequence(0) }, 2000)
+        }
         channel.setMethodCallHandler { call, result ->
                 when (call.method) {
                     "calibrationTrial" -> runCalibration(call.arguments as String, result)
