@@ -9,6 +9,13 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.IBinder
+import android.os.Messenger
+import android.os.Message
+import android.content.ComponentName
+import android.content.ServiceConnection
 import android.os.PowerManager
 import android.provider.Settings
 import android.content.pm.PackageManager
@@ -69,6 +76,50 @@ class MainActivity : FlutterActivity() {
             }
         }.start()
     }
+    private var trialBusy = false
+    private fun runCalibration(request: String, result: MethodChannel.Result) {
+        if (trialBusy) { result.error("BUSY", "Calibration trial running", null); return }
+        trialBusy = true
+        val handler = Handler(Looper.getMainLooper())
+        var finished = false
+        var bound = false
+        lateinit var connection: ServiceConnection
+        lateinit var timeout: Runnable
+        fun finish(value: String?, error: String?) {
+            if (finished) return
+            finished = true
+            handler.removeCallbacks(timeout)
+            if (bound) { try { unbindService(connection) } catch (_: Exception) {} }
+            // Allow the previous bound service to exit before starting another.
+            handler.postDelayed({
+                trialBusy = false
+                if (error != null) result.error("TRIAL", error, null) else result.success(value)
+            }, 1000)
+        }
+        val reply = Messenger(Handler(Looper.getMainLooper()) { msg ->
+            if (msg.what == 2) finish(msg.data.getString("result"), msg.data.getString("error"))
+            true
+        })
+        connection = object : ServiceConnection {
+            override fun onServiceConnected(name: ComponentName, binder: IBinder) {
+                try {
+                    val msg = Message.obtain(null, 1)
+                    msg.replyTo = reply
+                    msg.data.putString("request", request)
+                    Messenger(binder).send(msg)
+                } catch (e: Exception) { finish(null, e.toString()) }
+            }
+            override fun onServiceDisconnected(name: ComponentName) { finish(null, "Native trial process exited") }
+            override fun onBindingDied(name: ComponentName) { finish(null, "Native trial binding died") }
+            override fun onNullBinding(name: ComponentName) { finish(null, "Native trial unavailable") }
+        }
+        timeout = Runnable { finish(null, "Calibration trial timed out") }
+        handler.postDelayed(timeout, 180000)
+        try {
+            bound = bindService(Intent(this, CalibrationService::class.java), connection, Context.BIND_AUTO_CREATE)
+            if (!bound) finish(null, "Cannot start calibration process")
+        } catch (e: Exception) { finish(null, e.toString()) }
+    }
     private val channelName = "livechinese/overlay"
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -76,6 +127,7 @@ class MainActivity : FlutterActivity() {
         SubtitleOverlayService.onDismiss = { channel.invokeMethod("overlayDismissed", null) }
         channel.setMethodCallHandler { call, result ->
                 when (call.method) {
+                    "calibrationTrial" -> runCalibration(call.arguments as String, result)
                     "importModel", "exportModel" -> {
                         if (transferResult != null) { result.error("BUSY", "Transfer already active", null) }
                         else {

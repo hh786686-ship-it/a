@@ -76,6 +76,7 @@ jobs:
           flutter create --platforms=android --project-name=r2t2_live_chinese --org=org.livechinese .
           cp android_overrides/AndroidManifest.xml android/app/src/main/AndroidManifest.xml
           cp android_overrides/MainActivity.kt android/app/src/main/kotlin/org/livechinese/r2t2_live_chinese/MainActivity.kt
+          cp android_overrides/CalibrationService.kt android/app/src/main/kotlin/org/livechinese/r2t2_live_chinese/CalibrationService.kt
           cp android_overrides/SubtitleOverlayService.kt android/app/src/main/kotlin/org/livechinese/r2t2_live_chinese/SubtitleOverlayService.kt
           rm -f test/widget_test.dart
           python3 - <<'PY'
@@ -139,7 +140,7 @@ jobs:
             -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-29 \
             -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DCMAKE_CXX_SCAN_FOR_MODULES=OFF -DCMAKE_CXX_MODULE_STD=OFF -DCMAKE_CXX_COMPILER_IMPORT_STD= \
             -DCRISPASR_BUILD_TESTS=OFF -DCRISPASR_BUILD_EXAMPLES=OFF -DCRISPASR_BUILD_SERVER=OFF \
-            -DGGML_CPU_ARM_ARCH=armv8.2-a+dotprod -DGGML_CPU_KLEIDIAI=OFF -DGGML_CPU_REPACK=ON -DGGML_VULKAN=ON -DVulkan_INCLUDE_DIR=/tmp/vulkan-headers/include -DCMAKE_CXX_FLAGS="-I/tmp/vulkan-headers/include -I/tmp/lc-ort-headers" -DCMAKE_C_FLAGS=-I/tmp/vulkan-headers/include -DSPIRV-Headers_DIR="$(dirname "$spirv_config")" -DCMAKE_FIND_ROOT_PATH_MODE_PACKAGE=BOTH -DVulkan_GLSLC_EXECUTABLE="$(command -v glslc)"
+            -DGGML_CPU_ARM_ARCH=armv8.2-a+dotprod -DGGML_CPU_KLEIDIAI=OFF -DGGML_CPU_REPACK=OFF -DGGML_VULKAN=ON -DVulkan_INCLUDE_DIR=/tmp/vulkan-headers/include -DCMAKE_CXX_FLAGS="-I/tmp/vulkan-headers/include -I/tmp/lc-ort-headers" -DCMAKE_C_FLAGS=-I/tmp/vulkan-headers/include -DSPIRV-Headers_DIR="$(dirname "$spirv_config")" -DCMAKE_FIND_ROOT_PATH_MODE_PACKAGE=BOTH -DVulkan_GLSLC_EXECUTABLE="$(command -v glslc)"
           cmake --build /tmp/crispasr-vulkan/build --target crispasr-lib -j 2
           dest="$PWD/android/app/src/main/jniLibs/arm64-v8a"
           find /tmp/crispasr-vulkan/build/src /tmp/crispasr-vulkan/build/ggml/src -name 'lib*.so' -exec cp -L {} "$dest/" \;
@@ -373,9 +374,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create samsung-r2t2-a16-v0.51.0 \
+          gh release create samsung-r2t2-a16-v0.52.0 \
             build/app/outputs/flutter-apk/app-release.apk#LiveChinese-R2T2-A16.apk \
             --target "$GITHUB_SHA" \
-            --title "Live Chinese R2T2 – Samsung A16 v0.51.0" \
+            --title "Live Chinese R2T2 – Samsung A16 v0.52.0" \
             --notes "Combined experimental acceleration build. Original Q3 checkpoint, no additional recognition model. Includes original CrispASR accuracy-gated optimisation candidates. Phone latency and accuracy are not established." \
             --prerelease
