@@ -11,6 +11,8 @@ on:
     paths:
       - 'samsung-r2t2/scripts/patch_crisp_greedy.py'
       - 'samsung-r2t2/scripts/patch_crisp_profile.py'
+      - 'samsung-r2t2/scripts/patch_crisp_prefill.py'
+      - 'samsung-r2t2/native_llama/crisp_q3_prefill.h'
       - 'samsung-r2t2/scripts/benchmark_crisp_recorded.py'
       - 'samsung-r2t2/scripts/tune_qwen3.py'
       - 'samsung-r2t2/native_llama/test_crisp_greedy.cpp'
@@ -31,6 +33,8 @@ jobs:
           python3 samsung-r2t2/scripts/tune_qwen3.py /tmp/crisp
           python3 samsung-r2t2/scripts/patch_crisp_greedy.py /tmp/crisp
           python3 samsung-r2t2/scripts/patch_crisp_profile.py /tmp/crisp
+          cp samsung-r2t2/native_llama/crisp_q3_prefill.h /tmp/crisp/src/core/lc_q3_prefill.h
+          python3 samsung-r2t2/scripts/patch_crisp_prefill.py /tmp/crisp
           python3 samsung-r2t2/scripts/patch_incremental_mel.py /tmp/crisp
           python3 samsung-r2t2/scripts/patch_acoustic_graph_cache.py /tmp/crisp
           python3 samsung-r2t2/scripts/patch_incremental_conv.py /tmp/crisp

@@ -1,0 +1,91 @@
+#pragma once
+#include "ggml.h"
+#include "ggml-backend.h"
+#include "ggml-cpu.h"
+#include <algorithm>
+#include <cstdint>
+#include <cstring>
+#include <cstdlib>
+#include <vector>
+#if defined(__aarch64__) && defined(__linux__)
+#include <arm_neon.h>
+#include <sys/auxv.h>
+#include <asm/hwcap.h>
+#endif
+namespace lc_prefill {
+// Preserve original Q3_K values. Quantize activation with GGML's Q8_K routine.
+struct Q3 { uint8_t h[32],q[64],scales[12]; ggml_fp16_t d; };
+struct Q8 { float d; int8_t q[256]; int16_t sums[16]; };
+static_assert(sizeof(Q3)==110 && sizeof(Q8)==292,"K-block layout");
+inline thread_local bool enabled=false;
+inline thread_local unsigned planned=0,executed=0;
+inline bool supported(){
+#if defined(__aarch64__) && defined(__linux__) && defined(HWCAP_ASIMDDP)
+    return (getauxval(AT_HWCAP)&HWCAP_ASIMDDP)!=0;
+#else
+    return false;
+#endif
+}
+#if defined(__aarch64__) && defined(__linux__)
+inline int32x4_t dot(int8x16_t a,int8x16_t b){
+    int32x4_t v=vdupq_n_s32(0);
+    asm volatile(".arch_extension dotprod\n\tsdot %0.4s, %1.16b, %2.16b":"+w"(v):"w"(a),"w"(b));
+    return v;
+}
+inline void tile(const Q3* w,const Q8* q,int nb,int count,float* out){
+    for(int t=0;t<count;t++)out[t]=0;
+    for(int b=0;b<nb;b++){
+        uint32_t s[4]={};std::memcpy(s,w[b].scales,12);const uint32_t hi=s[2];
+        s[2]=((s[0]>>4)&0x0f0f0f0f)|(((hi>>4)&0x03030303)<<4);
+        s[3]=((s[1]>>4)&0x0f0f0f0f)|(((hi>>6)&0x03030303)<<4);
+        s[0]=(s[0]&0x0f0f0f0f)|((hi&0x03030303)<<4);
+        s[1]=(s[1]&0x0f0f0f0f)|(((hi>>2)&0x03030303)<<4);
+        const auto* sc=reinterpret_cast<const uint8_t*>(s);
+        int32x4_t acc[4]={vdupq_n_s32(0),vdupq_n_s32(0),vdupq_n_s32(0),vdupq_n_s32(0)};
+        for(int g=0;g<8;g++){
+            const auto mask=vdupq_n_u8(uint8_t(1u<<g));
+            const auto shift=vdupq_n_s8(int8_t(-2*(g%4)));
+            for(int h=0;h<2;h++){
+                const auto low=vandq_u8(vshlq_u8(vld1q_u8(w[b].q+32*(g/4)+16*h),shift),vdupq_n_u8(3));
+                const auto neg=vandq_u8(vceqq_u8(vandq_u8(vld1q_u8(w[b].h+16*h),mask),vdupq_n_u8(0)),vdupq_n_u8(4));
+                const auto a=vreinterpretq_s8_u8(vsubq_u8(low,neg));
+                const int scale=int(sc[g*2+h])-32;
+                for(int t=0;t<count;t++)acc[t]=vmlaq_n_s32(acc[t],dot(a,vld1q_s8(q[t*nb+b].q+32*g+16*h)),scale);
+            }
+        }
+        const float d=ggml_fp16_to_fp32(w[b].d);
+        for(int t=0;t<count;t++)out[t]+=(d*q[t*nb+b].d)*vaddvq_s32(acc[t]);
+    }
+}
+inline void compute(ggml_tensor* dst,int ith,int nth,void*){
+    const auto*w=dst->src[0],*x=dst->src[1];
+    const int k=int(w->ne[0]),rows=int(w->ne[1]),tokens=int(x->ne[1]),nb=k/256;
+    static thread_local std::vector<Q8> q;
+    q.resize(size_t(nb)*tokens);
+    const auto*traits=ggml_get_type_traits_cpu(GGML_TYPE_Q8_K);
+    for(int t=0;t<tokens;t++)traits->from_float(reinterpret_cast<const float*>(static_cast<const char*>(x->data)+t*x->nb[1]),q.data()+size_t(t)*nb,k);
+    const int first=int(int64_t(rows)*ith/nth),last=int(int64_t(rows)*(ith+1)/nth);
+    for(int t=0;t<tokens;t+=4){
+        const int count=std::min(4,tokens-t);
+        for(int r=first;r<last;r++){
+            float vals[4];
+            tile(reinterpret_cast<const Q3*>(static_cast<const char*>(w->data)+r*w->nb[1]),q.data()+size_t(t)*nb,nb,count,vals);
+            for(int j=0;j<count;j++)reinterpret_cast<float*>(static_cast<char*>(dst->data)+(t+j)*dst->nb[1])[r]=vals[j];
+        }
+    }
+}
+#endif
+inline ggml_tensor* mul(ggml_context* c,ggml_tensor*w,ggml_tensor*x){
+#if defined(__aarch64__) && defined(__linux__)
+    if(enabled&&w&&x&&w->type==GGML_TYPE_Q3_K&&x->type==GGML_TYPE_F32&&
+       w->buffer&&ggml_backend_buffer_get_type(w->buffer)==ggml_backend_cpu_buffer_type()&&
+       ggml_is_contiguous(w)&&ggml_is_contiguous(x)&&w->ne[0]==x->ne[0]&&w->ne[0]%256==0&&
+       w->ne[2]==1&&w->ne[3]==1&&x->ne[2]==1&&x->ne[3]==1&&x->ne[1]>=4&&x->ne[1]<=256&&
+       ggml_get_type_traits_cpu(GGML_TYPE_Q8_K)->from_float){
+        ggml_tensor*args[]={w,x};++planned;
+        return ggml_custom_4d(c,GGML_TYPE_F32,w->ne[1],x->ne[1],1,1,args,2,compute,GGML_N_TASKS_MAX,nullptr);
+    }
+#endif
+    return ggml_mul_mat(c,w,x);
+}
+}

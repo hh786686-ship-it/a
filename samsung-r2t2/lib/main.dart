@@ -111,14 +111,14 @@ class CrispProfile {
   static List<double>? snapshot(){
     try{
       _read??=ffi.DynamicLibrary.open('libcrispasr.so').lookupFunction<ffi.Double Function(ffi.Int32),double Function(int)>('livechinese_stream_profile');
-      return List<double>.generate(14,(i)=>_read!(i));
+      return List<double>.generate(15,(i)=>_read!(i));
     }catch(_){return null;}
   }
   static String report(List<double>? before,List<double>? after){
     if(before==null||after==null)return 'Original native profiling unavailable';
-    final d=List<double>.generate(14,(i)=>math.max(0.0,after[i]-before[i]));
+    final d=List<double>.generate(15,(i)=>math.max(0.0,after[i]-before[i]));
     if(d[5]==0)return 'No new native model call in this audio chunk';
-    return 'Mel ${d[0].round()}ms · encoder ${d[1].round()}ms · prefill ${d[2].round()}ms · generation ${d[3].round()}ms · ${d[4].round()} tokens / ${d[5].round()} calls · KV reused ${d[7].round()} / new ${d[8].round()} · graph setup ${d[9].round()}ms / compute ${d[10].round()}ms · fused greedy ${d[13].round()}';
+    return 'Mel ${d[0].round()}ms · encoder ${d[1].round()}ms · prefill ${d[2].round()}ms · generation ${d[3].round()}ms · ${d[4].round()} tokens / ${d[5].round()} calls · KV reused ${d[7].round()} / new ${d[8].round()} · graph setup ${d[9].round()}ms / compute ${d[10].round()}ms · fused greedy ${d[13].round()} · batched Q3 ${d[14].round()}';
   }
 }
 
@@ -156,8 +156,9 @@ Future<({CaptionEngine engine,String description})> chooseValidatedBackend(Map m
   final path=message['path'] as String, threads=message['threads'] as int? ?? 4;
   final exhaustive=message['alternative']=='auto-exhaustive';
   final calibrationWatch=Stopwatch()..start();
-  const quickBudget=Duration(seconds:45);
-  bool budgetAvailable()=>exhaustive||calibrationWatch.elapsed<quickBudget;
+  final trialWatch=Stopwatch();
+  const trialBudget=Duration(seconds:120);
+  bool budgetAvailable()=>exhaustive||!trialWatch.isRunning||trialWatch.elapsed<trialBudget;
   final fixtures=<CalibrationSample>[];
   final raw=(message['calibration'] as List).cast<Uint8List>();
   const phrases=['你好，今天天气很好。','我们一起学习中文。'];
@@ -168,7 +169,9 @@ Future<({CaptionEngine engine,String description})> chooseValidatedBackend(Map m
     fixtures.add(CalibrationSample(pcm,phrases[i]));
   }
   if(fixtures.length!=phrases.length||fixtures.any((f)=>f.pcm.isEmpty))throw StateError('Offline calibration audio missing');
-  CaptionEngine originalOpen({int step=800,int window=12000,int? nThreads,bool cache=false,bool greedy=false,bool preload=false,bool parallel=false,int gpuLayers=0,bool encoderGpu=false}){
+  CaptionEngine originalOpen({int step=800,int window=12000,int? nThreads,bool cache=false,bool greedy=false,bool preload=false,bool parallel=false,int gpuLayers=0,bool encoderGpu=false,bool batched=false}){
+    setNativeEnv('LIVECHINESE_Q3_BATCH_PREFILL',batched?'1':'0');
+    setNativeEnv('LIVECHINESE_GPU_PREFIX',(gpuLayers>0||encoderGpu)?'1':'0');
     setNativeEnv('CRISP_AUDIO_WINDOWED_ATTN','1');
     setNativeEnv('LIVECHINESE_ACOUSTIC_CACHE','1');
     setNativeEnv('LIVECHINESE_PARALLEL_PREFILL',parallel?'1':'0');
@@ -201,9 +204,10 @@ Future<({CaptionEngine engine,String description})> chooseValidatedBackend(Map m
     'CrispASR fused greedy':()=>originalOpen(greedy:true),
     'CrispASR exact audio caches':()=>originalOpen(cache:true),
     'CrispASR combined':()=>originalOpen(cache:true,greedy:true),
+    'CrispASR batched prefill':()=>originalOpen(cache:true,greedy:true,batched:true),
     'CrispASR combined parallel':()=>originalOpen(cache:true,greedy:true,parallel:true),
     if(exhaustive) 'CrispASR Vulkan encoder':()=>originalOpen(encoderGpu:true),
-    if(exhaustive) for(final layers in [1,2,4,8])
+    if(exhaustive) for(final layers in [1,2,4,8,16,999])
       'CrispASR Vulkan $layers layers':()=>originalOpen(gpuLayers:layers),
     if(preloadAllowed) 'CrispASR mmap preload':()=>originalOpen(cache:true,greedy:true,preload:true),
     for(final step in [320,400,600,1000])
@@ -230,13 +234,13 @@ Future<({CaptionEngine engine,String description})> chooseValidatedBackend(Map m
     final match=RegExp(r'^CrispASR search (\d+)/(\d+)/(\d+)/(\d+)$').firstMatch(name);
     if(match==null)return false;
     final n=int.parse(match.group(1)!),step=int.parse(match.group(2)!),window=int.parse(match.group(3)!),flags=int.parse(match.group(4)!);
-    if(!threadChoices.contains(n)||!stepChoices.contains(step)||!windowChoices.contains(window)||flags>15||((flags&8)!=0&&!preloadAllowed))return false;
-    candidates.putIfAbsent(name,()=>()=>originalOpen(nThreads:n,step:step,window:window,cache:(flags&1)!=0,greedy:(flags&2)!=0,parallel:(flags&4)!=0,preload:(flags&8)!=0));
+    if(!threadChoices.contains(n)||!stepChoices.contains(step)||!windowChoices.contains(window)||flags>31||((flags&8)!=0&&!preloadAllowed))return false;
+    candidates.putIfAbsent(name,()=>()=>originalOpen(nThreads:n,step:step,window:window,cache:(flags&1)!=0,greedy:(flags&2)!=0,parallel:(flags&4)!=0,preload:(flags&8)!=0,batched:(flags&16)!=0));
     return true;
   }
   // Cache only timings and backend identity from bundled test fixtures,
   // never microphone audio or user transcripts. Recheck the winner on startup.
-  final cache=File('$path.calibration-v50-${exhaustive?"exhaustive":"quick"}.json');
+  final cache=File('$path.calibration-v51-${exhaustive?"exhaustive":"quick"}.json');
   final modelStat=await File(path).stat();
   final key=jsonEncode([q3Hash,modelStat.size,modelStat.modified.millisecondsSinceEpoch,
     Platform.operatingSystemVersion,threads,message['compact'],message['flash'],
@@ -247,15 +251,18 @@ Future<({CaptionEngine engine,String description})> chooseValidatedBackend(Map m
       final name=saved['winner'] as String;
       final age=DateTime.now().millisecondsSinceEpoch-(saved['time'] as int);
       if(saved['key']==key&&age>=0&&age<Duration(days:7).inMilliseconds&&
-          (name=='CrispASR CPU'||name=='CrispASR combined')){
+          (name=='CrispASR CPU'||name=='CrispASR combined'||name=='CrispASR batched prefill')){
         parent.send({'type':'phase','phase':'Loading previously selected $name'});
         return (engine:candidates[name]!(),description:'$name · saved quick calibration');
       }
     }catch(_){}
   }
-  Future<CalibrationResult> measure(CaptionEngine engine,String label)=>calibrate(engine,fixtures,withinBudget:budgetAvailable,onFixture:(i,n){
-    parent.send({'type':'phase','phase':'$label · audio $i/$n'});
-  });
+  Future<CalibrationResult> measure(CaptionEngine engine,String label) async {
+    trialWatch..reset()..start();
+    try{return await calibrate(engine,fixtures,withinBudget:budgetAvailable,onFixture:(i,n){
+      parent.send({'type':'phase','phase':'$label · audio $i/$n'});
+    });}finally{trialWatch.stop();}
+  }
   late final CalibrationResult baseline;
   try{
     parent.send({'type':'phase','phase':'Loading original CrispASR baseline'});
@@ -305,7 +312,7 @@ Future<({CaptionEngine engine,String description})> chooseValidatedBackend(Map m
   final tested=<String>{...candidates.keys};
   final planned=exhaustive
       ?candidates.entries.toList().skip(1).toList()
-      :[MapEntry('CrispASR combined',candidates['CrispASR combined']!)];
+      :[MapEntry('CrispASR combined',candidates['CrispASR combined']!),MapEntry('CrispASR batched prefill',candidates['CrispASR batched prefill']!)];
   for(var i=0;i<planned.length&&budgetAvailable();i++){
     parent.send({'type':'timing','text':'Trial ${i+1}/${planned.length} · ${calibrationWatch.elapsed.inSeconds}s elapsed'});
     await evaluate(planned[i]);
@@ -321,6 +328,7 @@ Future<({CaptionEngine engine,String description})> chooseValidatedBackend(Map m
       'CrispASR fused greedy'=>2,
       'CrispASR exact audio caches'=>1,
       'CrispASR combined'=>3,
+      'CrispASR batched prefill'=>19,
       'CrispASR combined parallel'=>7,
       'CrispASR mmap preload'=>11,
       _=>0,
@@ -335,7 +343,7 @@ Future<({CaptionEngine engine,String description})> chooseValidatedBackend(Map m
         for(final t in threadChoices)comboName(t,step,window,flags),
         for(final t in stepChoices)comboName(n,t,window,flags),
         for(final t in windowChoices)comboName(n,step,t,flags),
-        for(final bit in [1,2,4,8])comboName(n,step,window,flags^bit),
+        for(final bit in [1,2,4,8,16])comboName(n,step,window,flags^bit),
       };
       for(final name in neighbours){
         if(tested.add(name)&&addCombo(name))await evaluate(MapEntry(name,candidates[name]!));
@@ -408,6 +416,8 @@ void recognitionWorker(SendPort parent) async {
           continue;
         }
         final layers = message['layers'] as int? ?? 0;
+        setNativeEnv('LIVECHINESE_Q3_BATCH_PREFILL','0');
+        setNativeEnv('LIVECHINESE_GPU_PREFIX','0');
         setNativeEnv('LIVECHINESE_CRISP_GREEDY','0');
         setNativeEnv('LIVECHINESE_CRISP_TOKEN_CACHE','0');
         setNativeEnv('CRISPASR_GGUF_PRELOAD','0');
@@ -1272,7 +1282,7 @@ class _LiveCaptionsState extends State<LiveCaptions> {
         if (_loadingModel) ...[
           const LinearProgressIndicator(),
           Text(_nativeTiming,style:const TextStyle(color:Colors.white70,fontSize:12)),
-          const Text('Quick calibration checks its time budget between native operations. If loading stops responding, force-stop the app; your verified model remains saved.',style:TextStyle(color:Colors.white70,fontSize:12)),
+          const Text('Quick calibration allows up to 120 seconds per fixture set; native operations cannot be interrupted. If loading stops responding, force-stop the app; your verified model remains saved.',style:TextStyle(color:Colors.white70,fontSize:12)),
         ],
         if (_listening) ...[
           LinearProgressIndicator(value: (_micLevel * 8).clamp(0.0, 1.0).toDouble()),

@@ -12,6 +12,8 @@ on:
       - 'samsung-r2t2/scripts/tune_qwen3.py'
       - 'samsung-r2t2/scripts/patch_crisp_greedy.py'
       - 'samsung-r2t2/scripts/patch_crisp_profile.py'
+      - 'samsung-r2t2/scripts/patch_crisp_prefill.py'
+      - 'samsung-r2t2/native_llama/crisp_q3_prefill.h'
       - 'samsung-r2t2/scripts/patch_audiocpp_q3.py'
       - 'samsung-r2t2/scripts/patch_llama_direct_q3.py'
       - 'samsung-r2t2/scripts/patch_llama_fusion.py'
@@ -113,6 +115,8 @@ jobs:
           python3 scripts/tune_qwen3.py /tmp/crispasr-vulkan
           python3 scripts/patch_crisp_greedy.py /tmp/crispasr-vulkan
           python3 scripts/patch_crisp_profile.py /tmp/crispasr-vulkan
+          cp native_llama/crisp_q3_prefill.h /tmp/crispasr-vulkan/src/core/lc_q3_prefill.h
+          python3 scripts/patch_crisp_prefill.py /tmp/crispasr-vulkan
           python3 scripts/export_crisp_audio.py /tmp/crispasr-vulkan
           python3 scripts/patch_incremental_mel.py /tmp/crispasr-vulkan
           python3 scripts/patch_acoustic_graph_cache.py /tmp/crispasr-vulkan
@@ -367,9 +371,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create samsung-r2t2-a16-v0.50.0 \
+          gh release create samsung-r2t2-a16-v0.51.0 \
             build/app/outputs/flutter-apk/app-release.apk#LiveChinese-R2T2-A16.apk \
             --target "$GITHUB_SHA" \
-            --title "Live Chinese R2T2 – Samsung A16 v0.50.0" \
+            --title "Live Chinese R2T2 – Samsung A16 v0.51.0" \
             --notes "Combined experimental acceleration build. Original Q3 checkpoint, no additional recognition model. Includes original CrispASR accuracy-gated optimisation candidates. Phone latency and accuracy are not established." \
             --prerelease
