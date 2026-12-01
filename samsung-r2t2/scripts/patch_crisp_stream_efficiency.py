@@ -56,22 +56,19 @@ edit("qwen3_asr.cpp","    lc_decoder_stats[4]+=1;",
     lc_decoder_stats[4]+=1;""")
 edit("crispasr_c_api.cpp","    if(i==15)return lc_audio_q3_calls();",
     "    if(i==15)return lc_audio_q3_calls();\n    if(i==16||i==17)return lc_qwen3_decoder_stat(i-8);")
-# Process a backlog in one model call instead of decoding every intermediate
-# prefix, keeping every audio sample and scaling the generation allowance.
-# Default remains stock chunk scheduling. Final tail still uses stock finish.
+# The v0.52 patch already coalesces up to two seconds. Preserve that
+# baseline exactly. The optional mode evaluates a larger pending snapshot,
+# retaining every sample and increasing the token allowance proportionally.
 edit("crispasr_c_api.cpp",
-    """                    const int count = chunk();
+    """                    const int count = state->r2t2 ? std::min((int)state->pending.size(), std::max(chunk(), 32000)) : chunk();
+                    if (state->r2t2 && count > chunk()) state->schedule.max_new = std::min(32, std::max(state->schedule.max_new, count / 1280));
                     const auto result =
                         core_qwen3_stream::step(state->algorithm, state->hooks, state->pending.data(), count,
                                                 state->r2t2 ? state->schedule.max_new : state->max_new);""",
-    """                    int count = chunk();
-                    int cap = state->r2t2 ? state->schedule.max_new : state->max_new;
-                    const char* coalesce=std::getenv("LIVECHINESE_COALESCE_BACKLOG");
-                    if(state->r2t2&&coalesce&&*coalesce=='1'&&state->schedule.step>0){
-                        const int step=state->schedule.step;
-                        const int extra=std::min(2,((int)state->pending.size()-count)/step);
-                        count+=extra*step;
-                        cap=std::max(cap,std::min(64,cap+extra*std::max(1,step/1280)));
-                    }
+    """                    const char* coalesce=std::getenv("LIVECHINESE_COALESCE_BACKLOG");
+                    const bool larger=state->r2t2&&coalesce&&*coalesce=='1';
+                    const int count = state->r2t2 ? std::min((int)state->pending.size(), std::max(chunk(), larger?64000:32000)) : chunk();
+                    if(state->r2t2&&count>chunk())state->schedule.max_new=std::min(larger?64:32,std::max(state->schedule.max_new,count/1280));
                     const auto result =
-                        core_qwen3_stream::step(state->algorithm, state->hooks, state->pending.data(), count,cap);""")
+                        core_qwen3_stream::step(state->algorithm, state->hooks, state->pending.data(), count,
+                                                state->r2t2 ? state->schedule.max_new : state->max_new);""")
