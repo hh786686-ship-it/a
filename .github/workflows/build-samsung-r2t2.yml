@@ -6,6 +6,7 @@ on:
       - build-r2t2-samsung-a16-20261124
       - r2t2-v054-regression-audit
       - r2t2-v055-adaptive-speed
+      - r2t2-v056-measured-prefill
     paths:
       - 'samsung-r2t2/lib/**'
       - 'samsung-r2t2/pubspec.yaml'
@@ -389,9 +390,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create samsung-r2t2-a16-v0.55.0 \
+          gh release create samsung-r2t2-a16-v0.56.0 \
             build/app/outputs/flutter-apk/app-release.apk#LiveChinese-R2T2-A16.apk \
             --target "$GITHUB_SHA" \
-            --title "Live Chinese R2T2 – Samsung A16 v0.55.0" \
-            --notes "Adaptive-speed candidate; not phone-validated. Original Q3 checkpoint, no additional recognition model. Includes original CrispASR accuracy-gated optimisation candidates. Phone latency and accuracy are not established." \
+            --title "Live Chinese R2T2 – Samsung A16 v0.56.0" \
+            --notes "Measured coalesced configuration plus experimental exact Q3 block reuse; not phone-validated. Original Q3 checkpoint, no additional recognition model. Includes original CrispASR accuracy-gated optimisation candidates. Phone latency and accuracy are not established." \
             --prerelease
