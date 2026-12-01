@@ -15,7 +15,7 @@ extern "C" double livechinese_stream_profile(int);
 int main(int argc,char**argv){
     if(argc<4)return 2;
     const std::string mode=argv[2];
-    if(mode!="base"&&mode!="packed"&&mode!="coalesced"&&mode!="adaptive"&&mode!="blockreuse"&&mode!="paced-base"&&mode!="paced-adaptive"&&mode!="preview320-4"&&mode!="preview480-8"&&mode!="preview640-8")return 2;
+    if(mode!="base"&&mode!="packed"&&mode!="coalesced"&&mode!="adaptive"&&mode!="blockreuse"&&mode!="paced-base"&&mode!="paced-adaptive"&&mode!="preview320-4"&&mode!="preview480-8"&&mode!="preview640-8"&&mode!="preview160-4"&&mode!="preview320-4-warm"&&mode!="preview160-4-warm")return 2;
     const bool paced=mode=="paced-base"||mode=="paced-adaptive"||mode.find("preview")==0;
     const bool opt=mode!="base"&&mode!="paced-base";
     const bool preview=mode.find("preview")==0;
@@ -39,6 +39,15 @@ int main(int argc,char**argv){
     if(!session)return 3;
     crispasr_session_set_max_new_tokens(session.get(),32);
     if(crispasr_session_stream_kind(session.get())<=0)return 4;
+    if(mode.find("-warm")!=std::string::npos){
+        const auto begin=std::chrono::steady_clock::now();
+        setenv("LIVECHINESE_WARM_HEADER","1",1);
+        auto* warm=crispasr_session_stream_open(session.get(),4,step,12000,0,"zh",0);
+        setenv("LIVECHINESE_WARM_HEADER","0",1);
+        if(!warm)return 6;
+        crispasr_stream_close(warm);
+        std::cout<<"WARM_HEADER_MS "<<std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count()<<"\n";
+    }
     for(int i=3;i<argc;i++){
         std::ifstream f(argv[i],std::ios::binary|std::ios::ate);
         const auto bytes=f.tellg();if(bytes<=0||bytes%4||bytes>16000*12*4)return 5;
