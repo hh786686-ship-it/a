@@ -35,6 +35,8 @@ jobs:
           python3 samsung-r2t2/scripts/patch_crisp_greedy.py /tmp/crisp
           python3 samsung-r2t2/scripts/patch_crisp_profile.py /tmp/crisp
           cp samsung-r2t2/native_llama/crisp_q3_prefill.h /tmp/crisp/src/core/lc_q3_prefill.h
+          mkdir -p /tmp/crisp/crisp_audio/src/core
+          cp samsung-r2t2/native_llama/crisp_q3_prefill.h /tmp/crisp/crisp_audio/src/core/lc_q3_prefill.h
           python3 samsung-r2t2/scripts/patch_crisp_prefill.py /tmp/crisp
           python3 samsung-r2t2/scripts/patch_incremental_mel.py /tmp/crisp
           python3 samsung-r2t2/scripts/patch_acoustic_graph_cache.py /tmp/crisp

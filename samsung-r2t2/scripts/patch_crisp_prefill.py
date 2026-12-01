@@ -32,3 +32,15 @@ edit("qwen3_asr.cpp","if (!ctx->params.use_gpu && ctx->lc_prompt_dim == dim) {",
 edit("qwen3_asr.cpp","    p.use_gpu = ctx->params.use_gpu;",
     """    const char* encoder_gpu=std::getenv("LIVECHINESE_ENCODER_GPU");
     p.use_gpu = ctx->params.use_gpu && (!encoder_gpu || *encoder_gpu!='0');""")
+
+# Apply the same lossless packed Q3 matrix kernel to eligible encoder
+# projections only. Other quantization types and opaque/GPU weights fall back.
+p=root/"../crisp_audio/src/audio_tower.cpp"
+s=p.read_text()
+s='#include "core/lc_q3_prefill.h"\n'+s.replace("ggml_mul_mat(", "lc_prefill::audio_mul(")
+s+='\nextern "C" __attribute__((visibility("default"))) unsigned long lc_audio_q3_calls(){return lc_prefill::audio_calls.load(std::memory_order_relaxed);}\n'
+p.write_text(s)
+edit("crispasr_c_api.cpp",'extern "C" double lc_qwen3_decoder_stat(int);',
+    'extern "C" double lc_qwen3_decoder_stat(int);\nextern "C" unsigned long lc_audio_q3_calls();')
+edit("crispasr_c_api.cpp","if(i>=7&&i<15)return lc_qwen3_decoder_stat(i-7);",
+    "if(i>=7&&i<15)return lc_qwen3_decoder_stat(i-7);\n    if(i==15)return lc_audio_q3_calls();")

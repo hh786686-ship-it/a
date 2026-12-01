@@ -3,6 +3,7 @@
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <cstdlib>
@@ -20,6 +21,8 @@ static_assert(sizeof(Q3)==110 && sizeof(Q8)==292,"K-block layout");
 inline thread_local bool enabled=false;
 inline thread_local unsigned planned=0,executed=0;
 inline thread_local bool wide=false;
+inline thread_local bool audio=false;
+inline std::atomic<unsigned long> audio_calls{0};
 inline bool supported(){
 #if defined(__aarch64__) && defined(__linux__) && defined(HWCAP_ASIMDDP)
     return (getauxval(AT_HWCAP)&HWCAP_ASIMDDP)!=0;
@@ -75,7 +78,8 @@ inline void compute(ggml_tensor* dst,int ith,int nth,void*user){
     const auto*traits=ggml_get_type_traits_cpu(GGML_TYPE_Q8_K);
     for(int t=0;t<tokens;t++)traits->from_float(reinterpret_cast<const float*>(static_cast<const char*>(x->data)+t*x->nb[1]),q.data()+size_t(t)*nb,k);
     const int first=int(int64_t(rows)*ith/nth),last=int(int64_t(rows)*(ith+1)/nth);
-    const int width=user?8:4;
+    const uintptr_t flags=reinterpret_cast<uintptr_t>(user);
+    const int width=(flags&1)?8:4;
     // Revisit the same small weight row while it is in L1, not the
     // entire matrix for each activation tile.
     for(int r=first;r<last;r++){
@@ -86,6 +90,7 @@ inline void compute(ggml_tensor* dst,int ith,int nth,void*user){
             for(int j=0;j<count;j++)reinterpret_cast<float*>(static_cast<char*>(dst->data)+(t+j)*dst->nb[1])[r]=vals[j];
         }
     }
+    if(ith==0&&(flags&2))audio_calls.fetch_add(1,std::memory_order_relaxed);
 }
 #endif
 inline ggml_tensor* mul(ggml_context* c,ggml_tensor*w,ggml_tensor*x){
@@ -96,9 +101,18 @@ inline ggml_tensor* mul(ggml_context* c,ggml_tensor*w,ggml_tensor*x){
        w->ne[2]==1&&w->ne[3]==1&&x->ne[2]==1&&x->ne[3]==1&&x->ne[1]>=4&&x->ne[1]<=256&&
        ggml_get_type_traits_cpu(GGML_TYPE_Q8_K)->from_float){
         ggml_tensor*args[]={w,x};++planned;
-        return ggml_custom_4d(c,GGML_TYPE_F32,w->ne[1],x->ne[1],1,1,args,2,compute,GGML_N_TASKS_MAX,wide?reinterpret_cast<void*>(uintptr_t(1)):nullptr);
+        return ggml_custom_4d(c,GGML_TYPE_F32,w->ne[1],x->ne[1],1,1,args,2,compute,GGML_N_TASKS_MAX,reinterpret_cast<void*>(uintptr_t(wide?1:0)|uintptr_t(audio?2:0)));
     }
 #endif
     return ggml_mul_mat(c,w,x);
+}
+inline ggml_tensor* audio_mul(ggml_context*c,ggml_tensor*w,ggml_tensor*x){
+    const char* opt=std::getenv("LIVECHINESE_Q3_ENCODER_BATCH");
+    if(!opt||*opt!='1'||!supported())return ggml_mul_mat(c,w,x);
+    const bool e=enabled,old=audio,b=wide;const unsigned p=planned;
+    enabled=true;audio=true;wide=true;
+    auto* result=mul(c,w,x);
+    enabled=e;audio=old;wide=b;planned=p;
+    return result;
 }
 }

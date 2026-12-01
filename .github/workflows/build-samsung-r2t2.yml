@@ -120,6 +120,8 @@ jobs:
           python3 scripts/patch_crisp_greedy.py /tmp/crispasr-vulkan
           python3 scripts/patch_crisp_profile.py /tmp/crispasr-vulkan
           cp native_llama/crisp_q3_prefill.h /tmp/crispasr-vulkan/src/core/lc_q3_prefill.h
+          mkdir -p /tmp/crispasr-vulkan/crisp_audio/src/core
+          cp native_llama/crisp_q3_prefill.h /tmp/crispasr-vulkan/crisp_audio/src/core/lc_q3_prefill.h
           python3 scripts/patch_crisp_prefill.py /tmp/crispasr-vulkan
           python3 scripts/export_crisp_audio.py /tmp/crispasr-vulkan
           python3 scripts/patch_incremental_mel.py /tmp/crispasr-vulkan

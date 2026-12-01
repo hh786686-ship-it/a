@@ -111,14 +111,14 @@ class CrispProfile {
   static List<double>? snapshot(){
     try{
       _read??=ffi.DynamicLibrary.open('libcrispasr.so').lookupFunction<ffi.Double Function(ffi.Int32),double Function(int)>('livechinese_stream_profile');
-      return List<double>.generate(15,(i)=>_read!(i));
+      return List<double>.generate(16,(i)=>_read!(i));
     }catch(_){return null;}
   }
   static String report(List<double>? before,List<double>? after){
     if(before==null||after==null)return 'Original native profiling unavailable';
-    final d=List<double>.generate(15,(i)=>math.max(0.0,after[i]-before[i]));
+    final d=List<double>.generate(16,(i)=>math.max(0.0,after[i]-before[i]));
     if(d[5]==0)return 'No new native model call in this audio chunk';
-    return 'Mel ${d[0].round()}ms · encoder ${d[1].round()}ms · prefill ${d[2].round()}ms · generation ${d[3].round()}ms · ${d[4].round()} tokens / ${d[5].round()} calls · KV reused ${d[7].round()} / new ${d[8].round()} · graph setup ${d[9].round()}ms / compute ${d[10].round()}ms · fused greedy ${d[13].round()} · batched Q3 ${d[14].round()}';
+    return 'Mel ${d[0].round()}ms · encoder ${d[1].round()}ms · prefill ${d[2].round()}ms · generation ${d[3].round()}ms · ${d[4].round()} tokens / ${d[5].round()} calls · KV reused ${d[7].round()} / new ${d[8].round()} · graph setup ${d[9].round()}ms / compute ${d[10].round()}ms · fused greedy ${d[13].round()} · batched Q3 ${d[14].round()} · encoder Q3 ${d[15].round()}';
   }
 }
 
@@ -155,9 +155,9 @@ class CrispCaptionEngine implements CaptionEngine,CalibrationCadence {
   final CrispasrSession session;
   StreamingSession? _stream;
   String _text='';
-  final counts=List<double>.filled(15,0);
+  final counts=List<double>.filled(16,0);
   final _hint=MobilePerformanceHint();
-  void _collect(List<double>? before){final after=CrispProfile.snapshot();if(before==null||after==null)return;for(var i=0;i<15;i++)counts[i]+=math.max(0.0,after[i]-before[i]);}
+  void _collect(List<double>? before){final after=CrispProfile.snapshot();if(before==null||after==null)return;for(var i=0;i<16;i++)counts[i]+=math.max(0.0,after[i]-before[i]);}
   final int stepMs,lengthMs;
   @override
   int get calibrationStepMs=>stepMs;
@@ -189,10 +189,11 @@ class CrispCaptionEngine implements CaptionEngine,CalibrationCadence {
   void close(){_hint.close();_stream?.close();_stream=null;session.close();}
 }
 
-CrispCaptionEngine openOriginal(Map message,{int step=800,int window=12000,int? nThreads,bool cache=false,bool greedy=false,bool preload=false,bool parallel=false,int gpuLayers=0,bool encoderGpu=false,bool batched=false,bool wide=false}){
+CrispCaptionEngine openOriginal(Map message,{int step=800,int window=12000,int? nThreads,bool cache=false,bool greedy=false,bool preload=false,bool parallel=false,int gpuLayers=0,bool encoderGpu=false,bool batched=false,bool wide=false,bool encoderBatch=false}){
     final path=message['path'] as String,threads=message['threads'] as int? ?? 4;
     setNativeEnv('LIVECHINESE_Q3_BATCH_PREFILL',batched?'1':'0');
     setNativeEnv('LIVECHINESE_Q3_PREFILL_TILE8',wide?'1':'0');
+    setNativeEnv('LIVECHINESE_Q3_ENCODER_BATCH',encoderBatch?'1':'0');
     setNativeEnv('LIVECHINESE_GPU_PREFIX',(gpuLayers>0||encoderGpu)?'1':'0');
     setNativeEnv('CRISP_AUDIO_WINDOWED_ATTN','1');
     setNativeEnv('LIVECHINESE_ACOUSTIC_CACHE','1');
@@ -219,7 +220,7 @@ CrispCaptionEngine openOriginal(Map message,{int step=800,int window=12000,int? 
 CrispCaptionEngine openOriginalConfig(Map message,Map config)=>openOriginal(message,
     step:config['step'] as int? ?? 800,window:config['window'] as int? ?? 12000,
     nThreads:config['threads'] as int?,cache:config['cache']==true,greedy:config['greedy']==true,
-    batched:config['batched']==true,wide:config['wide']==true,parallel:config['parallel']==true,
+    batched:config['batched']==true,wide:config['wide']==true,encoderBatch:config['encoderBatch']==true,parallel:config['parallel']==true,
     preload:config['preload']==true,gpuLayers:config['layers'] as int? ?? 0,encoderGpu:config['encoderGpu']==true);
 
 List<CalibrationSample> calibrationFixtures(Map message){
@@ -283,6 +284,7 @@ Future<Map<String,dynamic>> selectIsolatedConfig(Map<String,dynamic> message,voi
     {'name':'CPU baseline'},
     {'name':'Batched Q3 prefill','batched':true,'greedy':true,'cache':true},
     {'name':'Batched Q3 tile 8','batched':true,'greedy':true,'cache':true,'wide':true},
+    {'name':'Batched decoder and encoder','batched':true,'greedy':true,'cache':true,'wide':true,'encoderBatch':true},
     {'name':'Batched Q3 only','batched':true},
     {'name':'Fused and cached','greedy':true,'cache':true},
     if(exhaustive) ...[
@@ -332,10 +334,10 @@ Future<Map<String,dynamic>> selectIsolatedConfig(Map<String,dynamic> message,voi
       blocked.remove(name);
       if(i==0){baseline=measured;best=measured;}
       final valid=baseline!=null&&passesAccuracy(fixtures,baseline.transcripts,measured.transcripts);
-      final active=(config['batched']!=true||counts[14]>0)&&(config['greedy']!=true||counts[13]>0);
+      final active=(config['batched']!=true||counts[14]>0)&&(config['greedy']!=true||counts[13]>0)&&(config['encoderBatch']!=true||counts[15]>0);
       final faster=best!=null&&baseline!=null&&measured.score<best.score&&measured.firstCaptionMs<=baseline.firstCaptionMs&&measured.finalDelayMs<=baseline.finalDelayMs;
       if(i!=0&&valid&&active&&faster){winner=config;best=measured;}
-      report.add({'name':name,'accuracy':valid,'active':active,'first':measured.firstCaptionMs,'final':measured.finalDelayMs,'batched':counts[14],'greedy':counts[13]});
+      report.add({'name':name,'accuracy':valid,'active':active,'first':measured.firstCaptionMs,'final':measured.finalDelayMs,'batched':counts[14],'greedy':counts[13],'encoderQ3':counts[15]});
       progress('$name: accuracy ${valid?"pass":"fail"}, activation ${active?"pass":"fail"}, first ${measured.firstCaptionMs}ms, final ${measured.finalDelayMs}ms');
     }catch(e){
       report.add({'name':name,'status':'crash/timeout/error','detail':e.toString()});
@@ -390,6 +392,8 @@ void recognitionWorker(SendPort parent) async {
   CrispasrSession? session;
   CaptionEngine? alternative;
   int activeRun = -1;
+  Map? liveConfig;
+  var callsWithoutActivation=0;
   StreamingSession? nativeStream;
   int streamSamples = 0;
   String streamText = '';
@@ -429,6 +433,7 @@ void recognitionWorker(SendPort parent) async {
         final alt=message['alternative'] as String? ?? '';
         if(alt=='auto-validated'||alt=='auto-exhaustive'){
           final config=message['validatedConfig'] as Map;
+          liveConfig=config;callsWithoutActivation=0;
           final chosen=openOriginalConfig(message,config);
           alternative=chosen;
           parent.send({'type':'ready','kind':1,'nnapi':false,'backend':'CrispASR ${config['name']} · isolated calibration','fastCadence':false,'stepMs':chosen.stepMs});
@@ -443,6 +448,7 @@ void recognitionWorker(SendPort parent) async {
         }
         final layers = message['layers'] as int? ?? 0;
         setNativeEnv('LIVECHINESE_Q3_BATCH_PREFILL','0');
+        setNativeEnv('LIVECHINESE_Q3_ENCODER_BATCH','0');
         setNativeEnv('LIVECHINESE_GPU_PREFIX','0');
         setNativeEnv('LIVECHINESE_CRISP_GREEDY','0');
         setNativeEnv('LIVECHINESE_CRISP_TOKEN_CACHE','0');
@@ -531,7 +537,13 @@ void recognitionWorker(SendPort parent) async {
             committedText+=alternative!.finish(); alternative!.start(); streamSamples=0; streamText='';
           }
           if(alternative is CrispCaptionEngine){
-            parent.send({'type':'timing','run':run,'text':CrispProfile.report(beforeProfile,CrispProfile.snapshot())});
+            final after=CrispProfile.snapshot();
+            var detail=CrispProfile.report(beforeProfile,after);
+            if(liveConfig?['batched']==true&&beforeProfile!=null&&after!=null&&after[5]>beforeProfile[5]){
+              if(after[14]>beforeProfile[14])callsWithoutActivation=0;else callsWithoutActivation++;
+              if(callsWithoutActivation>=3)detail+=' · WARNING batched decoder not executing in recent live calls';
+            }
+            parent.send({'type':'timing','run':run,'text':detail});
           }
           parent.send({'type':'cumulativeCaption','run':run,'text':committedText+streamText});
         } else if (nativeStream != null) {
