@@ -422,7 +422,7 @@ public final class MainActivity extends Activity implements CaptionService.Liste
         updatingSliders = true;
         widthBar.setProgress(width);
         linesBar.setProgress(lines);
-        fontBar.setProgress(Math.round(font));
+        fontBar.setProgress((int) Math.round(font));
         updatingSliders = false;
         refreshSettingsLabels();
         if (captions != null) captions.updateSettings();
