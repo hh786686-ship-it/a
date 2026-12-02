@@ -69,7 +69,7 @@ int main(int argc,char**argv){
         if(!stream)return 6;
         char text[32768]={};double t0=0,t1=0;int64_t counter=0;
         const double before=livechinese_stream_profile(14),calls=livechinese_stream_profile(5),block=livechinese_stream_profile(18);
-        double stages[24];for(int k=0;k<24;k++)stages[k]=livechinese_stream_profile(k);
+        double stages[26];for(int k=0;k<26;k++)stages[k]=livechinese_stream_profile(k);
         const auto start=std::chrono::steady_clock::now();
         // First microphone chunk, then configured two- or four-second queued chunks. All samples
         // are delivered in order; no dropping even if processing falls behind.
@@ -95,7 +95,7 @@ int main(int argc,char**argv){
         if(crispasr_stream_get_text(stream.get(),text,sizeof(text),&t0,&t1,&counter)<=0)return 9;
         if(paced){std::cout<<"CAPTION "<<i-3<<" "<<elapsed()<<" "<<text<<"\n";std::cout<<"PACED_COMPUTE "<<i-3<<" "<<compute<<"\n";}
         std::cout<<"STREAM "<<text<<"\n";
-        std::cout<<"STAGES "<<i-3;for(int k=0;k<24;k++)std::cout<<" "<<(k==23?livechinese_stream_profile(k):livechinese_stream_profile(k)-stages[k]);std::cout<<"\n";
+        std::cout<<"STAGES "<<i-3;for(int k=0;k<26;k++)std::cout<<" "<<(k==23?livechinese_stream_profile(k):livechinese_stream_profile(k)-stages[k]);std::cout<<"\n";
         std::cout<<"STREAM_PROFILE "<<mode<<" "<<i-3<<" "<<off<<" "
           <<std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count()<<" "
           <<livechinese_stream_profile(5)-calls<<" "<<livechinese_stream_profile(14)-before<<" "<<livechinese_stream_profile(18)-block<<"\n";

@@ -24,6 +24,7 @@ inline thread_local bool wide=false;
 inline thread_local bool audio=false;
 inline std::atomic<unsigned long> audio_calls{0}, decoder_calls{0}, block_calls{0}, folded_calls{0}, last_query_calls{0}, cache_hit_frames{0}, cache_total_frames{0}, cache_window_frames{0};
 inline thread_local bool last_query_only=false;
+inline std::atomic<unsigned long> gpu_audio_matmuls{0}, gpu_decoder_matmuls{0};
 inline bool fold_enabled(){const char*e=std::getenv("LIVECHINESE_Q3_FOLD_SCALE");return e&&*e=='1';}
 inline bool supported(){
 #if defined(__aarch64__) && defined(__linux__) && defined(HWCAP_ASIMDDP)
