@@ -10,6 +10,7 @@ on:
       - r2t2-v057-first-caption
       - r2t2-v058-warm-prefix
       - r2t2-v059-device-priority
+      - r2t2-v060-prefill-gpu
     paths:
       - 'samsung-r2t2/lib/**'
       - 'samsung-r2t2/pubspec.yaml'
@@ -393,9 +394,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create samsung-r2t2-a16-v0.59.0 \
+          gh release create samsung-r2t2-a16-v0.60.0 \
             build/app/outputs/flutter-apk/app-release.apk#LiveChinese-R2T2-A16.apk \
             --target "$GITHUB_SHA" \
-            --title "Live Chinese R2T2 – Samsung A16 v0.59.0" \
+            --title "Live Chinese R2T2 – Samsung A16 v0.60.0" \
             --notes "Fast first-caption candidate with full-budget final repair and paced recognition tests; not phone-validated. Original Q3 checkpoint, no additional recognition model. Includes original CrispASR accuracy-gated optimisation candidates. Phone latency and accuracy are not established." \
             --prerelease

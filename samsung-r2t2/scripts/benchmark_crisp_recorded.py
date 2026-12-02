@@ -61,7 +61,7 @@ def main():
                     with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as f:f.write("\n"+json.dumps(info)+"\n")
                 if mode=="base" and not valid:raise RuntimeError("Actual streaming baseline failed per-clip CER gate")
             paced_base=None
-            for mode in ("paced-base","paced-adaptive","preview320-4","preview480-8","preview640-8","preview160-4","preview320-4-warm","preview160-4-warm","preview320-8-bounded"):
+            for mode in ("paced-base","paced-adaptive","preview320-4","preview480-8","preview640-8","preview160-4","preview320-4-warm","preview160-4-warm","preview320-8-bounded","preview320-8-bounded-last"):
                 proc=subprocess.run([a.stream_probe,a.model,mode,*clips],text=True,stdout=subprocess.PIPE,stderr=None,timeout=900)
                 print(proc.stdout,flush=True)
                 hyp=[normalize(line[7:]) for line in proc.stdout.splitlines() if line.startswith("STREAM ")]

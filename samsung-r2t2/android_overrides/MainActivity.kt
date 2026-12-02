@@ -114,7 +114,17 @@ class MainActivity : FlutterActivity() {
                     Messenger(binder).send(msg)
                 } catch (e: Exception) { finish(null, e.toString()) }
             }
-            override fun onServiceDisconnected(name: ComponentName) { finish(null, "Native trial process exited") }
+            override fun onServiceDisconnected(name: ComponentName) {
+                val detail = if (android.os.Build.VERSION.SDK_INT >= 30 && trialPid > 0) {
+                    try {
+                        val am = getSystemService(Context.ACTIVITY_SERVICE) as android.app.ActivityManager
+                        am.getHistoricalProcessExitReasons(packageName, trialPid, 1).firstOrNull()?.let {
+                            " reason=${it.reason} status=${it.status} description=${it.description}"
+                        } ?: ""
+                    } catch (_: Exception) { "" }
+                } else ""
+                finish(null, "Native trial process exited" + detail)
+            }
             override fun onBindingDied(name: ComponentName) { finish(null, "Native trial binding died") }
             override fun onNullBinding(name: ComponentName) { finish(null, "Native trial unavailable") }
         }
