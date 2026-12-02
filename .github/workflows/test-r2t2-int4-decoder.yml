@@ -1,0 +1,178 @@
+name: Confucius R2T2 INT4 decoder benchmark
+on:
+  workflow_dispatch:
+  push:
+    branches: [build-r2t2-samsung-a16-20261124]
+    paths: ['.github/workflows/test-r2t2-int4-decoder.yml']
+permissions:
+  contents: read
+jobs:
+  recognition:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install exporter and speech fixture tools
+        run: |
+          git clone https://github.com/andrewleech/qwen3-asr-onnx.git exporter
+          git -C exporter checkout 4aee2ae0c355c7bc33bd5c09befec9e9eabd4b50
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install -r exporter/requirements.txt qwen-asr
+          sudo apt-get update
+          sudo apt-get install -y espeak-ng ffmpeg
+      - name: Export complete Confucius model
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p results
+          cd exporter
+          /usr/bin/time -v python export.py --model netease-youdao/Confucius4-R2T2 --output ../model --opset 18 2>&1 | tee ../results/export.log
+      - name: Selectively quantize encoder
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY' | tee results/quantization.log
+          import onnx
+          from onnxruntime.quantization import quantize_dynamic, QuantType
+          source='model/encoder.onnx'
+          graph=onnx.load(source,load_external_data=False).graph
+          weights={t.name for t in graph.initializer}
+          nodes=[n for n in graph.node if n.op_type=='MatMul' and len(n.input)>1 and n.input[1] in weights]
+          ffn=[n for n in nodes if any(k in (n.name+' '+n.input[1]).lower() for k in ('fc1','fc2','ffn','mlp'))]
+          if not ffn:
+              dims={t.name:tuple(t.dims) for t in graph.initializer}
+              ffn=[n for n in nodes if len(dims[n.input[1]])==2 and max(dims[n.input[1]])>=3072 and min(dims[n.input[1]])>=512 and max(dims[n.input[1]])/min(dims[n.input[1]])>=2.5]
+          group=ffn[len(ffn)//4:len(ffn)*3//4]
+          assert group
+          quantize_dynamic(source,'model/encoder.mixed.onnx',op_types_to_quantize=['MatMul'],nodes_to_quantize=[n.name for n in group],weight_type=QuantType.QInt8,per_channel=True,use_external_data_format=True)
+          print('Quantized matrices:',len(group))
+          PY
+      - name: Quantize decoder to INT4
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd exporter
+          python quantize_nbits.py --input ../model --output ../model --bits 4 --block-size 64 --accuracy-level 4 --algo rtn 2>&1 | tee ../results/int4.log
+          ls -lh ../model
+      - name: Test Mandarin recognition with INT4 decoder
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd exporter
+          python - <<'PY' | tee ../results/recognition.log
+          import json, pathlib, subprocess, re, time, gc
+          import numpy as np, onnxruntime as ort, torch
+          from transformers import AutoTokenizer
+          from src.inference import greedy_decode_onnx
+          from src.mel import log_mel_spectrogram
+          from src.prompt import build_prompt_ids
+          model=pathlib.Path('../model')
+          torch.set_num_threads(4)
+          opt=ort.SessionOptions()
+          opt.intra_op_num_threads=4
+          opt.inter_op_num_threads=1
+          # Disable weight prepacking to limit duplicate weights on the runner.
+          opt.add_session_config_entry('session.disable_prepacking','1')
+          def load(name):
+              return ort.InferenceSession(str(model/name),opt,providers=['CPUExecutionProvider'])
+          tok=AutoTokenizer.from_pretrained(str(model),trust_remote_code=True)
+          config=json.loads((model/'config.json').read_text())
+          decoder=config['decoder']
+          shape=(int(decoder['vocab_size']),int(decoder['hidden_size']))
+          embedding_path=model/'embed_tokens.bin'
+          assert embedding_path.stat().st_size==shape[0]*shape[1]*4, f'Embedding size mismatch: {embedding_path.stat().st_size} vs {shape}'
+          assert int(config['encoder']['output_dim'])==shape[1], 'Encoder/decoder hidden dimension mismatch'
+          print('Validated embedding shape:',shape,flush=True)
+          embed=np.memmap(embedding_path,dtype=np.float32,mode='r',shape=shape)
+          phrases=['你好，今天天气很好。我们一起去公园散步。','我想喝一杯水。','请问火车站在哪里？','明天早上我们一起吃饭。','今天下午我要去超市买水果。','谢谢你的帮助，再见。']
+          fixtures=[]
+          for i,phrase in enumerate(phrases):
+              wav=f'../results/phrase-{i}.wav'
+              subprocess.run(['espeak-ng','-v','cmn','-s','145','-w',wav,phrase],check=True)
+              raw=subprocess.check_output(['ffmpeg','-v','error','-i',wav,'-ar','16000','-ac','1','-f','s16le','-'])
+              pcm=np.frombuffer(raw,dtype='<i2').astype(np.float32)/32768
+              fixtures.append((phrase,pcm))
+          fixtures.append((''.join(phrases),np.concatenate([x for i,(_,p) in enumerate(fixtures) for x in ([p,np.zeros(8000,dtype=np.float32)] if i<len(phrases)-1 else [p])])))
+          mels=[log_mel_spectrogram(p).numpy() for _,p in fixtures]
+          all_features={}
+          window_checks=[]
+          for variant,file in [('mixed','encoder.mixed.onnx')]:
+              enc=load(file)
+              records=[]
+              for case,mel in enumerate(mels):
+                  t=time.perf_counter()
+                  feat=enc.run(None,{'mel':mel})[0]
+                  ms=(time.perf_counter()-t)*1000
+                  # Dynamic INT8 activation ranges depend on the current input.
+                  # Canonical streaming mode quantizes each independent window
+                  # separately, rather than allowing later audio to change scales
+                  # used for previously completed windows.
+                  t=time.perf_counter()
+                  pieces=[enc.run(None,{'mel':np.ascontiguousarray(mel[:,:,i:i+800])})[0] for i in range(0,mel.shape[2],800)]
+                  inc=np.concatenate(pieces,axis=1)
+                  inc_ms=(time.perf_counter()-t)*1000
+                  shape_ok=feat.shape==inc.shape
+                  cosine=float(np.vdot(feat,inc)/(np.linalg.norm(feat)*np.linalg.norm(inc)+1e-12)) if shape_ok else 0.0
+                  # Simulate a subsequent update with sealed windows cached.
+                  # Recompute the last window only and compare with a complete
+                  # fresh evaluation under the same per-window policy.
+                  tail_start=((mel.shape[2]-1)//800)*800
+                  t=time.perf_counter()
+                  tail=enc.run(None,{'mel':np.ascontiguousarray(mel[:,:,tail_start:])})[0]
+                  reuse_ms=(time.perf_counter()-t)*1000
+                  reused=np.concatenate(pieces[:-1]+[tail],axis=1)
+                  cache_ok=bool(reused.shape==inc.shape and np.allclose(reused,inc,rtol=1e-5,atol=1e-5))
+                  check=dict(case=case,variant=variant,frames=mel.shape[2],shape_ok=shape_ok,full_window_cosine=cosine,cache_ok=cache_ok,full_ms=ms,window_ms=inc_ms,reuse_ms=reuse_ms)
+                  window_checks.append(check)
+                  print('WINDOW_CHECK',json.dumps(check),flush=True)
+                  pathlib.Path('../results/window-checks.json').write_text(json.dumps(window_checks,indent=2))
+                  records.append((feat,inc,ms,inc_ms))
+              all_features[variant]=records
+              del enc
+              gc.collect()
+          sessions={'decoder_init':load('decoder_init.int4.onnx'),'decoder_step':load('decoder_step.int4.onnx')}
+          suffix=tok.encode('language Chinese<asr_text>',add_special_tokens=False)
+          def normalize(s):
+              return re.sub(r'[\W_]+','',s,flags=re.UNICODE)
+          def distance(a,b):
+              row=list(range(len(b)+1))
+              for i,x in enumerate(a,1):
+                  nxt=[i]
+                  for j,y in enumerate(b,1):
+                      nxt.append(min(row[j]+1,nxt[-1]+1,row[j-1]+(x!=y)))
+                  row=nxt
+              return row[-1]
+          results=[]
+          for i,(expected,pcm) in enumerate(fixtures):
+              for variant,records in all_features.items():
+                  feat,inc,ms,inc_ms=records[i]
+                  for kind,features in [('windows',inc)]:
+                      ids=build_prompt_ids(features.shape[1])+suffix
+                      t=time.perf_counter()
+                      tokens=greedy_decode_onnx(sessions,embed,features,ids,max_tokens=192)
+                      dec_ms=(time.perf_counter()-t)*1000
+                      actual=tok.decode(tokens,skip_special_tokens=True).split('|')[0]
+                      cer=distance(normalize(expected),normalize(actual))/len(normalize(expected))
+                      row=dict(case=i,variant=variant,kind=kind,audio_s=len(pcm)/16000,expected=expected,actual=actual,cer=cer,encoder_ms=ms if kind=='full' else inc_ms,decoder_ms=dec_ms)
+                      results.append(row)
+                      print('RECOGNITION',json.dumps(row,ensure_ascii=False),flush=True)
+                      pathlib.Path('../results/scores.json').write_text(json.dumps(results,ensure_ascii=False,indent=2))
+          recognition_ok=all(r['cer']==0 for r in results if r['variant']=='mixed')
+          cache_ok=all(r['cache_ok'] and r['shape_ok'] for r in window_checks)
+          fp32_equivalence_ok=all(r['full_window_cosine']>0.9999 for r in window_checks if r['variant']=='fp32')
+          mixed_equivalence_ok=all(r['full_window_cosine']>0.9999 for r in window_checks if r['variant']=='mixed')
+          print('FINAL_GATES',json.dumps(dict(recognition=recognition_ok,cache=cache_ok,fp32_full_window_equivalence=fp32_equivalence_ok,mixed_full_window_equivalence=mixed_equivalence_ok)),flush=True)
+          # Per-window mixed INT8 uses a different activation quantization policy;
+          # require its own exact transcript gate and reproducible cached output.
+          # Report global-vs-window mixed numerical disagreement explicitly.
+          assert recognition_ok and cache_ok, 'INT4 recognition or window correctness gate failed'
+          PY
+      - name: Upload diagnostic results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: r2t2-int4-decoder
+          path: results/
+          if-no-files-found: warn

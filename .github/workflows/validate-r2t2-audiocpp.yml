@@ -1,0 +1,49 @@
+name: Validate alternative R2T2 Q3 engine
+on:
+  workflow_dispatch:
+  push:
+    branches: [build-r2t2-samsung-a16-20261124]
+    paths:
+      - 'samsung-r2t2/scripts/patch_audiocpp_q3.py'
+      - '.github/workflows/validate-r2t2-audiocpp.yml'
+permissions:
+  contents: read
+jobs:
+  compatibility:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch pinned alternative runtime
+        run: |
+          git clone https://github.com/0xShug0/audio.cpp.git /tmp/audiocpp
+          git -C /tmp/audiocpp checkout 1cffad9909ca6fe81472d2755fe09a0bd57255c7
+          git -C /tmp/audiocpp submodule update --init --recursive --depth 1
+      - name: Fetch only metadata and original Q3 checkpoint on CI
+        run: |
+          mkdir -p /tmp/r2t2-model
+          base=https://huggingface.co/netease-youdao/Confucius4-R2T2/resolve/main
+          for f in config.json generation_config.json tokenizer.json preprocessor_config.json processor_config.json vocab.json merges.txt tokenizer_config.json; do
+            curl -fsSL --retry 3 "$base/$f" -o "/tmp/r2t2-model/$f" || rm -f "/tmp/r2t2-model/$f"
+          done
+          test -s /tmp/r2t2-model/config.json
+          test -s /tmp/r2t2-model/generation_config.json
+          layout=$(python3 -c 'import json; print("thinker" if "thinker_config" in json.load(open("/tmp/r2t2-model/config.json")) else "hf")')
+          python3 samsung-r2t2/scripts/patch_audiocpp_q3.py /tmp/audiocpp "$layout"
+          curl -fL --retry 3 https://github.com/hh786686-ship-it/a/releases/download/samsung-r2t2-a16-v0.24.0/confucius4-r2t2-q3_k.gguf -o /tmp/r2t2-model/confucius4-r2t2-q3_k.gguf
+          echo '95f7fb5d4d2d52abbfbb86157a7cbdff0ac58be4c983a3fb40c89fbe0fcf86cb  /tmp/r2t2-model/confucius4-r2t2-q3_k.gguf' | sha256sum -c -
+      - name: Build CPU engine and C ABI on host
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build libssl-dev espeak-ng ffmpeg
+          cmake -S /tmp/audiocpp -B /tmp/audiocpp/build -G Ninja -DCMAKE_BUILD_TYPE=Release -DENGINE_ENABLE_CUDA=OFF -DENGINE_ENABLE_HIP=OFF -DENGINE_ENABLE_VULKAN=OFF -DENGINE_ENABLE_METAL=OFF -DAUDIOCPP_BUILD_C_API=ON -DAUDIOCPP_BUILD_NATIVE_MODEL_MANAGER=OFF
+          cmake --build /tmp/audiocpp/build --target audiocpp audiocpp_cli -j 2
+      - name: Run original checkpoint on synthetic Mandarin audio
+        run: |
+          espeak-ng -v cmn -w /tmp/mandarin.wav '你好，今天天气很好。'
+          exe=$(find /tmp/audiocpp/build -type f -name audiocpp_cli -perm -u+x | head -1)
+          test -n "$exe"
+          ffmpeg -v error -i /tmp/mandarin.wav -ar 16000 -ac 1 -f f32le /tmp/mandarin.pcm
+          python3 samsung-r2t2/scripts/benchmark_q3_transcript.py --engine audiocpp-cpu --pcm /tmp/mandarin.pcm --transcript /tmp/transcript.txt -- timeout 300 "$exe" --task asr --mode streaming --family confucius4_r2t2 --model /tmp/r2t2-model --backend cpu --audio /tmp/mandarin.wav --session-option confucius4_r2t2.chunk_size_ms=800 --text-out /tmp/transcript.txt
+          test -s /tmp/transcript.txt
+          cat /tmp/transcript.txt

@@ -1,0 +1,147 @@
+name: Validate windowed encoder on distinct Mandarin speech
+on:
+  workflow_dispatch:
+  push:
+    branches: [build-r2t2-samsung-a16-20261124]
+    paths: ['.github/workflows/test-q3-cache.yml']
+permissions:
+  contents: read
+jobs:
+  benchmark:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Build CrispASR
+        run: |
+          git clone --depth 1 --branch v0.8.55 --recurse-submodules --shallow-submodules https://github.com/CrispStrobe/CrispASR.git engine
+          cmake -S engine -B engine/build -DCMAKE_BUILD_TYPE=Release -DCRISPASR_BUILD_TESTS=OFF -DCRISPASR_BUILD_SERVER=OFF -DGGML_NATIVE=OFF
+          cmake --build engine/build --target crispasr-cli -j 2
+      - name: Obtain verified Q3 and speech
+        run: |
+          curl -fL --retry 4 https://github.com/hh786686-ship-it/a/releases/download/samsung-r2t2-a16-v0.24.0/confucius4-r2t2-q3_k.gguf -o q3.gguf
+          echo '95f7fb5d4d2d52abbfbb86157a7cbdff0ac58be4c983a3fb40c89fbe0fcf86cb  q3.gguf' | sha256sum -c
+          sudo apt-get update
+          sudo apt-get install -y espeak-ng ffmpeg
+          espeak-ng -v cmn -s 145 -w speech.wav '你好，今天天气很好。我们一起去公园散步。'
+          ffmpeg -y -i speech.wav -ar 16000 -ac 1 -c:a pcm_s16le test.wav
+      - name: Compare stock and corrected streaming
+        run: |
+          set -euo pipefail
+          mkdir -p results
+          /usr/bin/time -v engine/build/bin/crispasr -m q3.gguf -f test.wav --backend qwen3 -l zh -t 4 2>&1 | tee results/baseline.log
+          timeout 600 python3 engine/tools/qwen3_stream_client.py -m q3.gguf -f test.wav -o results/stock.json --step-ms 1000 --lookahead-ms 0 -t 4
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path('engine/src/core/qwen3_stream.h')
+          s=p.read_text()
+          # Do not feed unstable text back into the next generation.
+          # Decode from the full audio with an empty prefix instead.
+          old='r.prefix = prefix;'
+          assert s.count(old)==2
+          s=s.replace(old,'prefix.clear();\n    r.prefix = prefix;')
+          # Give complete hypotheses a bounded but sufficient token budget.
+          old='h.generate(st.audio_accum, utf8_encode(prefix), max_new_tokens)'
+          assert s.count(old)==2
+          s=s.replace(old,'h.generate(st.audio_accum, utf8_encode(prefix), std::max(64, max_new_tokens))')
+          p.write_text(s)
+          # The websocket server uses the CLI adapter, not the C API.
+          p=Path('engine/examples/cli/crispasr_backend_qwen3.cpp')
+          s=p.read_text()
+          old='        hooks_.encode = [this]'
+          assert s.count(old)==1
+          s=s.replace(old,'        cfg_.force_language = U"Chinese";\n        fprintf(stderr, "LC_MANDARIN_STREAM_ACTIVE\\n");\n'+old)
+          old='            if (st_.text.size() > committed_.size())\n                committed_ += st_.text.substr(committed_.size());'
+          assert s.count(old)==1
+          s=s.replace(old,'            committed_ = st_.text;')
+          # Avoid irrevocably committing unstable partial hypotheses.
+          old='            if (r.fixed_text.size() > committed_.size()) {'
+          assert s.count(old)==1
+          s=s.replace(old,'            if (false && r.fixed_text.size() > committed_.size()) {')
+          p.write_text(s)
+          # Force Mandarin using exactly the assistant prefill used by the
+          # successful non-streaming C API. Set the parser language too.
+          p=Path('engine/src/crispasr_c_api.cpp')
+          s=p.read_text()
+          old='        state->schedule.init(2560, 2560);'
+          assert s.count(old)==1
+          s=s.replace(old,'        state->algorithm.cfg.force_language = U"Chinese";\n        state->schedule.init(16000, 0);')
+          p.write_text(s)
+          # Stop at the R2T2 delimiter rather than allowing runaway generation.
+          p=Path('engine/src/core/qwen3_stream_model.h')
+          s=p.read_text()
+          old='        if (step + 1 == max_new)'
+          assert s.count(old)==1
+          s=s.replace(old,'        if (bytes.find(\'|\') != std::string::npos || bytes.find(\'#\') != std::string::npos) {\n            bytes.resize(bytes.find_first_of("|#"));\n            break;\n        }\n'+old)
+          p.write_text(s)
+          PY
+          cmake --build engine/build --target crispasr-cli -j 2
+          CRISPASR_QWEN3_STREAM_STEP_MS=1000 CRISPASR_QWEN3_STREAM_LOOKAHEAD_MS=0 /usr/bin/time -f 'uncached wall seconds=%e' timeout 600 python3 engine/tools/qwen3_stream_client.py -m q3.gguf -f test.wav -o results/corrected.json --step-ms 1000 --lookahead-ms 0 -t 4
+          # Compare encoder windowed attention against the dense baseline,
+          # without the previous experimental KV cache.
+          CRISP_AUDIO_WINDOWED_ATTN=1 CRISPASR_QWEN3_STREAM_STEP_MS=1000 CRISPASR_QWEN3_STREAM_LOOKAHEAD_MS=0 /usr/bin/time -f 'windowed wall seconds=%e' timeout 600 python3 engine/tools/qwen3_stream_client.py -m q3.gguf -f test.wav -o results/windowed.json --step-ms 1000 --lookahead-ms 0 -t 4
+          # Use distinct utterances with natural gaps, not eight identical
+          # copies which can trigger the model's repetition suppression.
+          python3 - <<'PY'
+          import wave, subprocess, json
+          phrases=['你好，今天天气很好。我们一起去公园散步。','我想喝一杯水。','请问火车站在哪里？','明天早上我们一起吃饭。','今天下午我要去超市买水果。','谢谢你的帮助，再见。']
+          pcm=[]
+          for i, phrase in enumerate(phrases):
+              subprocess.run(['espeak-ng','-v','cmn','-s','145','-w',f'phrase-{i}.wav',phrase],check=True)
+              pcm.append(subprocess.check_output(['ffmpeg','-v','error','-i',f'phrase-{i}.wav','-ar','16000','-ac','1','-f','s16le','-']))
+          with wave.open('long.wav','wb') as f:
+              f.setparams((1,2,16000,0,'NONE','not compressed'))
+              f.writeframes((b'\0'*16000).join(pcm))
+          with open('results/expected.json','w') as f:
+              json.dump(phrases,f,ensure_ascii=False)
+          PY
+          for mode in 0 1; do
+            for threads in 2 4 6; do
+              CRISP_AUDIO_WINDOWED_ATTN=$mode /usr/bin/time -f "encoder mode=$mode threads=$threads wall=%e rss=%M" engine/build/bin/crispasr -m q3.gguf -f long.wav --backend qwen3 -l zh -t "$threads" 2>&1 | tee "results/long-$mode-$threads.log"
+            done
+          done
+          python3 - <<'PY'
+          import json, re
+          from pathlib import Path
+          expected='你好今天天气很好我们一起去公园散步'
+          def normalize(s):
+              return ''.join(re.findall(r'[\u4e00-\u9fff]',s or ''))
+          for name in ('stock','corrected'):
+              d=json.loads(Path('results/'+name+'.json').read_text())
+              print(name, 'calls:',len(d['calls']), 'transcript:',d['completed'])
+          assert 'LC_MANDARIN_STREAM_ACTIVE' in Path('results/corrected.json.server.log').read_text(), 'Patched CLI adapter was not exercised'
+          corrected=json.loads(Path('results/corrected.json').read_text())
+          assert normalize(corrected['completed'])==expected, 'Corrected streaming failed exact Mandarin transcript gate'
+          windowed=json.loads(Path('results/windowed.json').read_text())
+          print('Windowed transcript:',windowed['completed'])
+          assert windowed['completed']==corrected['completed'], 'Windowed encoder changed final output'
+          assert [c['after_text'] for c in windowed['calls']]==[c['after_text'] for c in corrected['calls']], 'Windowed encoder changed intermediate hypotheses'
+          # Score all characters, including omissions, substitutions and
+          # insertions. Baseline failures are reported, not treated as a
+          # failure of the candidate. Require exact candidate recognition.
+          reference=normalize(''.join(json.loads(Path('results/expected.json').read_text())))
+          def distance(a,b):
+              row=list(range(len(b)+1))
+              for i,x in enumerate(a,1):
+                  nextrow=[i]
+                  for j,y in enumerate(b,1):
+                      nextrow.append(min(row[j]+1,nextrow[-1]+1,row[j-1]+(x!=y)))
+                  row=nextrow
+              return row[-1]
+          scores={}
+          for p in sorted(Path('results').glob('long-*.log')):
+              lines=p.read_text().splitlines()
+              print(p.name,[l for l in lines if 'encoder mode=' in l])
+              text=''.join(normalize(l) for l in lines if re.search(r'[\u4e00-\u9fff]',l))
+              score=distance(reference,text)/len(reference)
+              scores[p.stem]=score
+              print('Long transcript:',text,'CER:',score)
+          Path('results/scores.json').write_text(json.dumps(scores))
+          assert scores['long-1-4']==0, 'Optimised four-thread encoder failed exact transcript gate'
+          PY
+      - name: Upload benchmark logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: q3-encoder-benchmark
+          path: results/
+          if-no-files-found: warn

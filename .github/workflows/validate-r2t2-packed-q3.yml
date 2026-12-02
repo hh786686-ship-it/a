@@ -1,0 +1,49 @@
+name: Validate direct packed Q3 native kernel
+on:
+  workflow_dispatch:
+  push:
+    branches: [build-r2t2-samsung-a16-20261124]
+    paths:
+      - 'samsung-r2t2/native_llama/packed_q3.h'
+      - 'samsung-r2t2/scripts/test_packed_q3_native.py'
+      - 'samsung-r2t2/native_llama/profile_q3.cpp'
+      - '.github/workflows/validate-r2t2-packed-q3.yml'
+permissions:
+  contents: read
+jobs:
+  packed:
+    strategy:
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install numpy gguf
+      - run: python3 samsung-r2t2/scripts/test_packed_q3_native.py
+  pgo:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y clang-18 llvm-18
+      - name: Train and verify ARM64 profile-guided kernel build
+        run: |
+          set -euo pipefail
+          src=samsung-r2t2/native_llama/profile_q3.cpp
+          clang++-18 -std=c++17 -O3 -march=armv8.2-a+dotprod "$src" -o /tmp/q3-standard
+          clang++-18 -std=c++17 -O3 -march=armv8.2-a+dotprod -fprofile-instr-generate "$src" -o /tmp/q3-train
+          LLVM_PROFILE_FILE=/tmp/q3.profraw /tmp/q3-train
+          llvm-profdata-18 merge /tmp/q3.profraw -o /tmp/q3.profdata
+          clang++-18 -std=c++17 -O3 -march=armv8.2-a+dotprod -fprofile-instr-use=/tmp/q3.profdata "$src" -o /tmp/q3-pgo
+          /tmp/q3-standard | tee /tmp/standard.txt
+          /tmp/q3-pgo | tee /tmp/pgo.txt
+          python3 - <<'PY'
+          import pathlib,math
+          def parse(path):
+              return dict(x.split('=') for x in pathlib.Path(path).read_text().split())
+          a,b=parse('/tmp/standard.txt'),parse('/tmp/pgo.txt')
+          assert math.isclose(float(a['checksum']),float(b['checksum']),rel_tol=1e-6,abs_tol=1e-5),(a,b)
+          print('ARM64 host PGO parity passed; not Android-device PGO or phone timing')
+          PY

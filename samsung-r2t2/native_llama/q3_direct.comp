@@ -1,0 +1,63 @@
+#version 450
+// Direct packed Q3_K projection; workgroup tuned on the target device. Raw byte stream is padded to uint32.
+// One workgroup per output row; no FP32 weight expansion.
+#ifndef LC_WG
+#define LC_WG 64
+#endif
+#ifdef LC_SUBGROUP
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#endif
+layout(local_size_x=LC_WG) in;
+layout(set=0,binding=0,std430) readonly buffer Weight { uint w[]; };
+#ifdef LC_VECTOR
+layout(set=0,binding=1,std430) readonly buffer Input { vec4 x[]; };
+#else
+layout(set=0,binding=1,std430) readonly buffer Input { float x[]; };
+#endif
+layout(set=0,binding=2,std430) writeonly buffer Output { float y[]; };
+layout(push_constant) uniform Params { uint rows; uint cols; uint stride; uint tokens; } p;
+shared float accum[LC_WG];
+uint byte_at(uint i){return (w[i>>2u] >> ((i&3u)*8u))&255u;}
+void main(){
+    uint r=gl_WorkGroupID.x, t=gl_LocalInvocationID.x, token=gl_WorkGroupID.y;
+    if(r>=p.rows||token>=p.tokens)return;
+    float sum=0.0;
+    for(uint block=0u;block<p.cols/256u;block++){
+        uint base=r*p.stride+110u*block;
+        uint bits=byte_at(base+108u)|(byte_at(base+109u)<<8u);
+        float d=unpackHalf2x16(bits).x;
+#ifdef LC_VECTOR
+        for(uint i=4u*t;i<256u;i+=4u*uint(LC_WG)){
+            uint g=i/16u;
+            int sc=int(((byte_at(base+96u+g%8u)>>(4u*(g/8u)))&15u)|(((byte_at(base+104u+g%4u)>>(2u*(g/4u)))&3u)<<4u))-32;
+            vec4 q;
+            for(uint j=0u;j<4u;j++){
+                uint k=i+j;
+                int lo=int((byte_at(base+32u+(k/128u)*32u+k%32u)>>(2u*((k/32u)%4u)))&3u);
+                int hi=int((byte_at(base+k%32u)>>(k/32u))&1u);
+                q[j]=float(lo-4*(1-hi));
+            }
+            sum+=dot(x[(token*p.cols+block*256u+i)/4u],q)*(d*float(sc));
+        }
+#else
+        for(uint i=t;i<256u;i+=uint(LC_WG)){
+            uint g=i/16u;
+            int lo=int((byte_at(base+32u+(i/128u)*32u+i%32u)>>(2u*((i/32u)%4u)))&3u);
+            int hi=int((byte_at(base+i%32u)>>(i/32u))&1u);
+            int sc=int(((byte_at(base+96u+g%8u)>>(4u*(g/8u)))&15u)|(((byte_at(base+104u+g%4u)>>(2u*(g/4u)))&3u)<<4u))-32;
+            sum+=x[token*p.cols+block*256u+i]*float(lo-4*(1-hi))*(d*float(sc));
+        }
+ #endif
+    }
+#ifdef LC_SUBGROUP
+    float subtotal=subgroupAdd(sum);
+    if(subgroupElect())accum[gl_SubgroupID]=subtotal;
+    barrier();
+    if(t==0u){float total=0.0;for(uint j=0u;j<gl_NumSubgroups;j++)total+=accum[j];y[token*p.rows+r]=total;}
+#else
+    accum[t]=sum;barrier();
+    for(uint n=uint(LC_WG)/2u;n>0u;n>>=1u){if(t<n)accum[t]+=accum[t+n];barrier();}
+    if(t==0u)y[token*p.rows+r]=accum[0];
+#endif
+}

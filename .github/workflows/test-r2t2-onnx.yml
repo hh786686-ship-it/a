@@ -1,0 +1,139 @@
+name: Confucius R2T2 mixed precision encoder and incremental windows
+on:
+  workflow_dispatch:
+  push:
+    branches: [build-r2t2-samsung-a16-20261124]
+    paths: ['.github/workflows/test-r2t2-onnx.yml']
+permissions:
+  contents: read
+jobs:
+  encoder:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install pinned exporter
+        run: |
+          git clone https://github.com/andrewleech/qwen3-asr-onnx.git exporter
+          git -C exporter checkout 4aee2ae0c355c7bc33bd5c09befec9e9eabd4b50
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install -r exporter/requirements.txt qwen-asr
+      - name: Export actual Confucius encoder
+        run: |
+          mkdir -p results
+          cd exporter
+          /usr/bin/time -v python export.py --model netease-youdao/Confucius4-R2T2 --skip-decoder --output ../model --opset 18 2>&1 | tee ../results/export.log
+        shell: bash
+      - name: Compare selective quantization and exact encoder window reuse
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY' | tee results/benchmark.log
+          import onnx, onnxruntime as ort, numpy as np, time, pathlib, json, gc
+          from onnxruntime.quantization import quantize_dynamic, QuantType
+          source='model/encoder.onnx'
+          graph=onnx.load(source,load_external_data=False).graph
+          weights={t.name for t in graph.initializer}
+          nodes=[n for n in graph.node if n.op_type=='MatMul' and len(n.input)>1 and n.input[1] in weights]
+          print('Constant-weight MatMul nodes:',len(nodes))
+          print('Weight names:',[(n.name,n.input[1]) for n in nodes])
+          assert len(nodes)>0
+          # Do not quantize activation-to-activation attention products.
+          # Prefer feed-forward weights; leave attention and output projection
+          # intact. Also test narrower subsets by ordered layer position.
+          ffn=[n for n in nodes if any(k in (n.name+' '+n.input[1]).lower() for k in ('fc1','fc2','ffn','mlp'))]
+          if not ffn:
+              # Some dynamo exports anonymize initializer names. Use only
+              # matrices whose largest dimension is the FFN expansion size.
+              dims={t.name:tuple(t.dims) for t in graph.initializer}
+              ffn=[n for n in nodes if len(dims[n.input[1]])==2 and max(dims[n.input[1]])>=3072 and min(dims[n.input[1]])>=512 and max(dims[n.input[1]])/min(dims[n.input[1]])>=2.5]
+          print('FFN candidates:',len(ffn))
+          assert ffn,'Could not identify feed-forward matrices'
+          opt=ort.SessionOptions()
+          opt.intra_op_num_threads=4
+          opt.inter_op_num_threads=1
+          def session(path):
+              return ort.InferenceSession(str(path),opt,providers=['CPUExecutionProvider'])
+          def run(s,x):
+              return s.run(None,{s.get_inputs()[0].name:x})[0]
+          def bench(s,x):
+              run(s,x)
+              times=[]
+              for _ in range(3):
+                  t=time.perf_counter()
+                  y=run(s,x)
+                  times.append(time.perf_counter()-t)
+              return y,float(np.median(times)*1000)
+          def cos(a,b):
+              return float(np.vdot(a,b)/(np.linalg.norm(a)*np.linalg.norm(b)+1e-12))
+          rng=np.random.default_rng(42)
+          frames=(100,400,799,800,801,1200,1600,2400)
+          inputs={n:rng.normal(-0.5,0.3,(1,128,n)).astype(np.float32) for n in frames}
+          base=session(source)
+          ref={n:bench(base,x) for n,x in inputs.items()}
+          # The exporter has independent 800-mel-frame attention windows.
+          # Reuse only sealed windows with identical mel inputs, never an
+          # unfinished window. This tests encoder equivalence, not raw-audio
+          # streaming mel normalization or end-to-end recognition.
+          x=inputs[2400]
+          full=ref[2400][0]
+          pieces=[run(base,x[:,:,i:i+800]) for i in range(0,2400,800)]
+          combined=np.concatenate(pieces,axis=1)
+          assert combined.shape==full.shape
+          window_cos=cos(full,combined)
+          print('INCREMENTAL_WINDOW cosine',window_cos,'max_abs',float(np.max(np.abs(full-combined))))
+          assert window_cos>0.99999,'Window reuse not numerically equivalent'
+          cached=pieces[:2]
+          _,tail_ms=bench(base,x[:,:,1600:])
+          print('INCREMENTAL_WINDOW full_ms',ref[2400][1],'new_window_ms',tail_ms)
+          del base
+          gc.collect()
+          candidates={
+              'all_weight_matmul':nodes,
+              'ffn_only':ffn,
+              'ffn_middle_half':ffn[len(ffn)//4:len(ffn)*3//4],
+              'ffn_middle_quarter':ffn[len(ffn)*3//8:len(ffn)*5//8],
+          }
+          results={}
+          for name,group in candidates.items():
+              if not group: continue
+              out=pathlib.Path('model')/(name+'.onnx')
+              try:
+                  quantize_dynamic(source,str(out),op_types_to_quantize=['MatMul'],
+                                   nodes_to_quantize=[n.name for n in group],
+                                   weight_type=QuantType.QInt8,per_channel=True,
+                                   use_external_data_format=True)
+                  s=session(out)
+                  rows=[]
+                  for n,x in inputs.items():
+                      y,ms=bench(s,x)
+                      expected,baseline_ms=ref[n]
+                      assert y.shape==expected.shape and np.isfinite(y).all()
+                      row=dict(frames=n,cosine=cos(expected,y),fp32_ms=baseline_ms,int8_ms=ms)
+                      rows.append(row)
+                      print(name,row,flush=True)
+                  results[name]=rows
+                  del s
+              except Exception as e:
+                  print('CANDIDATE_FAILED',name,repr(e),flush=True)
+              finally:
+                  gc.collect()
+                  for p in out.parent.glob(out.name+'*'):
+                      if p.is_file(): p.unlink()
+          pathlib.Path('results/mixed-precision.json').write_text(json.dumps(results,indent=2))
+          passing=[name for name,rows in results.items() if min(r['cosine'] for r in rows)>0.95]
+          print('NUMERIC_PASS',passing)
+          assert passing,'No selective INT8 candidate passed the numerical gate'
+          faster=[name for name in passing if np.median([r['int8_ms']/r['fp32_ms'] for r in results[name]])<0.95]
+          print('ACCURATE_AND_FASTER',faster)
+          assert faster,'No candidate meets both accuracy and speed thresholds'
+          PY
+      - name: Upload diagnostics only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: onnx-encoder-diagnostics
+          path: results/
+          if-no-files-found: warn

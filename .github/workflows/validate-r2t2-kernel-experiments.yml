@@ -1,0 +1,59 @@
+name: Validate custom Q3 Vulkan shader and incremental mel patch
+on:
+  workflow_dispatch:
+  push:
+    branches: [build-r2t2-samsung-a16-20261124]
+    paths:
+      - 'samsung-r2t2/native_llama/q3_direct.comp'
+      - 'samsung-r2t2/scripts/compile_q3_vulkan.py'
+      - 'samsung-r2t2/native_llama/q3_vulkan.h'
+      - 'samsung-r2t2/native_llama/test_q3_vulkan.cpp'
+      - 'samsung-r2t2/native_llama/packed_q3.h'
+      - 'samsung-r2t2/scripts/patch_incremental_mel.py'
+      - 'samsung-r2t2/scripts/patch_acoustic_graph_cache.py'
+      - 'samsung-r2t2/scripts/patch_incremental_conv.py'
+      - 'samsung-r2t2/scripts/patch_fft_twiddles.py'
+      - 'samsung-r2t2/scripts/patch_simd_mel.py'
+      - 'samsung-r2t2/native_llama/test_acoustic_cache.cpp'
+      - '.github/workflows/validate-r2t2-kernel-experiments.yml'
+permissions:
+  contents: read
+jobs:
+  shader:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y glslc spirv-tools libvulkan-dev mesa-vulkan-drivers
+      - run: |
+          python3 samsung-r2t2/scripts/compile_q3_vulkan.py samsung-r2t2/native_llama/q3_direct.comp /tmp/q3_spv.h
+          c++ -std=c++17 -O2 -I/tmp samsung-r2t2/native_llama/test_q3_vulkan.cpp -lvulkan -o /tmp/q3-test
+          export VK_ICD_FILENAMES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' | head -1)"
+          test -n "$VK_ICD_FILENAMES"
+          /tmp/q3-test
+          echo "Software Vulkan numerical execution only; not Mali GPU performance"
+  mel:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          git clone --depth 1 --branch v0.8.55 --recurse-submodules --shallow-submodules https://github.com/CrispStrobe/CrispASR.git /tmp/crisp
+          python3 samsung-r2t2/scripts/patch_incremental_mel.py /tmp/crisp
+          python3 samsung-r2t2/scripts/patch_acoustic_graph_cache.py /tmp/crisp
+          python3 samsung-r2t2/scripts/patch_incremental_conv.py /tmp/crisp
+          python3 samsung-r2t2/scripts/patch_fft_twiddles.py /tmp/crisp
+          python3 samsung-r2t2/scripts/patch_simd_mel.py /tmp/crisp
+          cp samsung-r2t2/native_llama/test_acoustic_cache.cpp /tmp/crisp/lc_cache_test.cpp
+          printf '\nadd_executable(lc_cache_test lc_cache_test.cpp)\ntarget_link_libraries(lc_cache_test PRIVATE crisp_audio)\n' >> /tmp/crisp/CMakeLists.txt
+          cmake -S /tmp/crisp -B /tmp/crisp/build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCRISPASR_BUILD_TESTS=OFF -DCRISPASR_BUILD_EXAMPLES=OFF -DCRISPASR_BUILD_SERVER=OFF -DGGML_VULKAN=OFF
+          cmake --build /tmp/crisp/build --target lc_cache_test -j 2
+      - name: Compare original and cached acoustic encoder on same checkpoint
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y espeak-ng ffmpeg
+          curl -fL --retry 3 https://github.com/hh786686-ship-it/a/releases/download/samsung-r2t2-a16-v0.24.0/confucius4-r2t2-q3_k.gguf -o /tmp/original.gguf
+          echo '95f7fb5d4d2d52abbfbb86157a7cbdff0ac58be4c983a3fb40c89fbe0fcf86cb  /tmp/original.gguf' | sha256sum -c -
+          espeak-ng -v cmn -w /tmp/mandarin.wav '你好，今天天气很好。我们一起学习中文。'
+          ffmpeg -v error -i /tmp/mandarin.wav -ar 16000 -ac 1 -f f32le /tmp/mandarin.pcm
+          testbin=$(find /tmp/crisp/build -name lc_cache_test -type f -perm -u+x | head -1)
+          test -n "$testbin"
+          "$testbin" /tmp/original.gguf /tmp/mandarin.pcm

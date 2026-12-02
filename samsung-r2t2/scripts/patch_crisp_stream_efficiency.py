@@ -1,0 +1,74 @@
+#!/usr/bin/env python3
+"""Separate optional exact last-layer pruning/native GQA and backlog scheduling.
+Never discard PCM; coalescing changes intermediate hypotheses and is gated
+against recorded speech using the live scheduler. Other candidates are opt-in.
+"""
+from pathlib import Path
+import sys
+root=Path(sys.argv[1])/"src"
+def edit(path,a,b):
+    p=root/path;s=p.read_text()
+    assert s.count(a)==1,(path,a,s.count(a))
+    p.write_text(s.replace(a,b))
+def edit_kv(a,b):
+    p=root/"qwen3_asr.cpp";s=p.read_text()
+    marker="static ggml_cgraph* qwen3_asr_build_graph_llm_kv("
+    i=s.index(marker);tail=s[i:]
+    assert tail.count(a)==1,(a,tail.count(a))
+    p.write_text(s[:i]+tail.replace(a,b))
+# Avoid computing final-layer FFN for previous tokens. All layer K/V writes
+# still occur. The last layer's per-position FFN cannot affect earlier K/V.
+edit("qwen3_asr.cpp",
+    "    const int T = n_tokens;\n    const int Lk = n_past + T;",
+    """    const int T = n_tokens;
+    const char* prune_opt=std::getenv("LIVECHINESE_LAST_FFN");
+    const bool prune=prune_opt&&*prune_opt=='1'&&last_token_only&&!capture_hidden&&T>1&&!ctx->params.use_gpu;
+    const int Lk = n_past + T;""")
+edit("qwen3_asr.cpp",
+    "    const core_attn::KvSelfAttnParams kvp = {",
+    """    const char* gqa_opt=std::getenv("LIVECHINESE_NATIVE_GQA");
+    const bool native_gqa=gqa_opt&&*gqa_opt=='1'&&!ctx->params.use_gpu;
+    const core_attn::KvSelfAttnParams kvp = {""")
+edit("qwen3_asr.cpp",
+    "/*gqa_mode*/ core_attn::GQA_MANUAL_CONT,",
+    "/*gqa_mode*/ native_gqa ? core_attn::GQA_NATIVE : core_attn::GQA_MANUAL_CONT,")
+edit_kv(
+    "        // ---- FFN ----\n        residual = cur;",
+    """        // ---- FFN ----
+        if(prune&&il+1==hp.llm_n_layers)
+            cur=ggml_view_2d(ctx0,cur,d,1,cur->nb[1],size_t(T-1)*cur->nb[1]);
+        residual = cur;""")
+edit("qwen3_asr.cpp",
+    "    if (last_token_only && T > 1) {\n        cur = ggml_view_2d(ctx0, cur, d, 1, cur->nb[1], (size_t)(T - 1) * cur->nb[1]);",
+    "    if (last_token_only && cur->ne[1] > 1) {\n        cur = ggml_view_2d(ctx0, cur, d, 1, cur->nb[1], (size_t)(cur->ne[1] - 1) * cur->nb[1]);")
+# Count successful graphs that use each new mode, not just env settings.
+edit("qwen3_asr.cpp","static thread_local double lc_decoder_stats[7]={};","static thread_local double lc_decoder_stats[9]={};")
+edit("qwen3_asr.cpp","i>=0&&i<7?lc_decoder_stats[i]:0;","i>=0&&i<9?lc_decoder_stats[i]:0;")
+# i==7 already belongs to packed Q3; use separate exported selector indices
+# 8 and 9, leaving index 7 unchanged.
+edit("qwen3_asr.cpp","i>=0&&i<9?lc_decoder_stats[i]:0;",
+    "i==8?lc_decoder_stats[7]:i==9?lc_decoder_stats[8]:i>=0&&i<7?lc_decoder_stats[i]:0;")
+edit("qwen3_asr.cpp","    lc_decoder_stats[4]+=1;",
+    """    const char* lc_prune=std::getenv("LIVECHINESE_LAST_FFN");
+    const char* lc_gqa=std::getenv("LIVECHINESE_NATIVE_GQA");
+    if(n_tokens>1&&!ctx->params.use_gpu&&lc_prune&&*lc_prune=='1')lc_decoder_stats[7]+=1;
+    if(!ctx->params.use_gpu&&lc_gqa&&*lc_gqa=='1')lc_decoder_stats[8]+=1;
+    lc_decoder_stats[4]+=1;""")
+edit("crispasr_c_api.cpp","    if(i==15)return lc_audio_q3_calls();",
+    "    if(i==15)return lc_audio_q3_calls();\n    if(i==16||i==17)return lc_qwen3_decoder_stat(i-8);")
+# The v0.52 patch already coalesces up to two seconds. Preserve that
+# baseline exactly. The optional mode evaluates a larger pending snapshot,
+# retaining every sample and increasing the token allowance proportionally.
+edit("crispasr_c_api.cpp",
+    """                    const int count = state->r2t2 ? std::min((int)state->pending.size(), std::max(chunk(), 32000)) : chunk();
+                    if (state->r2t2 && count > chunk()) state->schedule.max_new = std::min(32, std::max(state->schedule.max_new, count / 1280));
+                    const auto result =
+                        core_qwen3_stream::step(state->algorithm, state->hooks, state->pending.data(), count,
+                                                state->r2t2 ? state->schedule.max_new : state->max_new);""",
+    """                    const char* coalesce=std::getenv("LIVECHINESE_COALESCE_BACKLOG");
+                    const bool larger=state->r2t2&&coalesce&&*coalesce=='1';
+                    const int count = state->r2t2 ? std::min((int)state->pending.size(), std::max(chunk(), larger?64000:32000)) : chunk();
+                    if(state->r2t2&&count>chunk())state->schedule.max_new=std::min(larger?64:32,std::max(state->schedule.max_new,count/1280));
+                    const auto result =
+                        core_qwen3_stream::step(state->algorithm, state->hooks, state->pending.data(), count,
+                                                state->r2t2 ? state->schedule.max_new : state->max_new);""")

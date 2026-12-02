@@ -1,0 +1,41 @@
+name: Validate Q3 compatibility primitives for MNN ONNX TVM
+on:
+  workflow_dispatch:
+  push:
+    branches: [build-r2t2-samsung-a16-20261124]
+    paths:
+      - 'samsung-r2t2/scripts/q3k_exact.py'
+      - 'samsung-r2t2/scripts/test_q3k_backends.py'
+      - 'samsung-r2t2/scripts/patch_mnn_q3.py'
+      - '.github/workflows/validate-r2t2-q3-primitives.yml'
+permissions:
+  contents: read
+jobs:
+  arithmetic:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: [mnn, onnx, tvm]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install reference and test backend
+        env:
+          BACKEND: ${{ matrix.backend }}
+        run: |
+          pip install numpy 'gguf>=0.17'
+          case "$BACKEND" in
+            onnx) pip install onnx onnxruntime ;;
+            tvm) pip install apache-tvm ;;
+            mnn)
+              git clone --filter=blob:none https://github.com/alibaba/MNN.git /tmp/mnn
+              git -C /tmp/mnn checkout 73d5297bc3cfa9ad274488aec25e6cb1acc7d474
+              python3 samsung-r2t2/scripts/patch_mnn_q3.py /tmp/mnn
+              ;;
+          esac
+      - name: Verify exact Q3 arithmetic and backend representation
+        run: python3 samsung-r2t2/scripts/test_q3k_backends.py ${{ matrix.backend }} /tmp/mnn
