@@ -50,6 +50,14 @@ void main() {
     expect(const CalibrationResult(['你好','你好'],80,80,computeMs:160,peakBacklogMs:101).improvesOn(baseline),isFalse);
     expect(CalibrationTiming.fromWire(faster.timings.first.toWire()).toWire(),[80,80,80,80,80]);
   });
+  test('reaction policy accepts measured A16 fast preview but preserves end-to-end bounds',(){
+    const base=CalibrationResult(['你好','你好','你好','你好'],8785,47678,computeMs:212041,peakBacklogMs:14808,timings:[CalibrationTiming(10575,17167,17829,801,8974),CalibrationTiming(8290,16626,17692,1061,10997),CalibrationTiming(8575,31212,33613,2399,13515),CalibrationTiming(7700,125708,142907,14808,26458)]);
+    const fast=CalibrationResult(['你好','你好','你好','你好'],4431,26117,computeMs:128363,peakBacklogMs:10772,timings:[CalibrationTiming(6392,10489,11783,1270,6327),CalibrationTiming(3827,6860,8560,1699,5678),CalibrationTiming(3476,22329,25368,2834,12328),CalibrationTiming(4029,64792,82652,10772,29020)]);
+    expect(fast.improvesOn(base),isFalse);
+    expect(fast.improvesReactionOn(base),isTrue);
+    expect(fast.reactionScore,lessThan(base.reactionScore));
+    expect(base.improvesReactionOn(fast),isFalse);
+  });
   test('expired calibration never starts inference',() async {
     final engine=FakeCalibrationEngine();
     await expectLater(calibrate(engine,[CalibrationSample(Float32List(1),'你好')],withinBudget:()=>false),throwsStateError);

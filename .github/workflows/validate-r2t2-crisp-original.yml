@@ -8,7 +8,7 @@ on:
         type: boolean
         default: false
   push:
-    branches: [build-r2t2-samsung-a16-20261124, r2t2-v054-regression-audit, r2t2-v055-adaptive-speed, r2t2-v056-measured-prefill, r2t2-v057-first-caption, r2t2-v058-warm-prefix]
+    branches: [build-r2t2-samsung-a16-20261124, r2t2-v054-regression-audit, r2t2-v055-adaptive-speed, r2t2-v056-measured-prefill, r2t2-v057-first-caption, r2t2-v058-warm-prefix, r2t2-v059-device-priority]
     paths:
       - 'samsung-r2t2/scripts/patch_crisp_greedy.py'
       - 'samsung-r2t2/scripts/patch_crisp_profile.py'

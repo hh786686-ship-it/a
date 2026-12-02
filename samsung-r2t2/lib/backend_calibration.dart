@@ -59,6 +59,21 @@ final class CalibrationResult {
   final List<CalibrationTiming> timings;
   const CalibrationResult(this.transcripts,this.firstCaptionMs,this.finalDelayMs,{this.computeMs=0,this.peakBacklogMs=0,this.timings=const []});
   int get score => firstCaptionMs+finalDelayMs+peakBacklogMs;
+  int get reactionScore => 4*firstCaptionMs+finalDelayMs+peakBacklogMs;
+  bool improvesReactionOn(CalibrationResult other){
+    if(timings.isEmpty||timings.length!=other.timings.length||
+       firstCaptionMs>=other.firstCaptionMs||finalDelayMs>other.finalDelayMs||
+       computeMs>other.computeMs||peakBacklogMs>other.peakBacklogMs)return false;
+    for(var i=0;i<timings.length;i++){
+      final a=timings[i],b=other.timings[i];
+      // Short clips have small absolute backlog: allow at most 1 s extra,
+      // or 30% on longer clips. Preserve end-to-end and total work bounds.
+      if(a.first>b.first||a.last>b.last||a.compute>b.compute||
+         a.backlog>b.backlog+math.max(1000,b.backlog*3~/10)||
+         a.maxCall>b.maxCall+math.max(1000,b.maxCall~/5))return false;
+    }
+    return true;
+  }
   bool improvesOn(CalibrationResult other)=>score<other.score&&firstCaptionMs<=other.firstCaptionMs&&finalDelayMs<=other.finalDelayMs&&computeMs<=other.computeMs&&peakBacklogMs<=other.peakBacklogMs&&timings.length==other.timings.length&&List.generate(timings.length,(i)=>timings[i].noRegression(other.timings[i])).every((v)=>v);
 }
 
