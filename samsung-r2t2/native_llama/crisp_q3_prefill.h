@@ -22,7 +22,9 @@ inline thread_local bool enabled=false;
 inline thread_local unsigned planned=0,executed=0;
 inline thread_local bool wide=false;
 inline thread_local bool audio=false;
-inline std::atomic<unsigned long> audio_calls{0}, decoder_calls{0}, block_calls{0};
+inline std::atomic<unsigned long> audio_calls{0}, decoder_calls{0}, block_calls{0}, folded_calls{0}, last_query_calls{0}, cache_hit_frames{0}, cache_total_frames{0}, cache_window_frames{0};
+inline thread_local bool last_query_only=false;
+inline bool fold_enabled(){const char*e=std::getenv("LIVECHINESE_Q3_FOLD_SCALE");return e&&*e=='1';}
 inline bool supported(){
 #if defined(__aarch64__) && defined(__linux__) && defined(HWCAP_ASIMDDP)
     return (getauxval(AT_HWCAP)&HWCAP_ASIMDDP)!=0;
@@ -36,7 +38,11 @@ inline int32x4_t dot(int8x16_t a,int8x16_t b){
     asm volatile(".arch_extension dotprod\n\tsdot %0.4s, %1.16b, %2.16b":"+w"(v):"w"(a),"w"(b));
     return v;
 }
-template<int N> inline void tile_impl(const Q3* w,const Q8* q,int nb,float* out){
+inline int32x4_t dot_acc(int32x4_t v,int8x16_t a,int8x16_t b){
+    asm volatile(".arch_extension dotprod\n\tsdot %0.4s, %1.16b, %2.16b":"+w"(v):"w"(a),"w"(b));
+    return v;
+}
+template<int N,bool Fold=false> inline void tile_impl(const Q3* w,const Q8* q,int nb,float* out){
     for(int t=0;t<N;t++)out[t]=0;
     for(int b=0;b<nb;b++){
         if(b+4<nb)__builtin_prefetch(w+b+4,0,1);
@@ -55,19 +61,27 @@ template<int N> inline void tile_impl(const Q3* w,const Q8* q,int nb,float* out)
                 const auto neg=vandq_u8(vceqq_u8(vandq_u8(vld1q_u8(w[b].h+16*h),mask),vdupq_n_u8(0)),vdupq_n_u8(4));
                 const auto a=vreinterpretq_s8_u8(vsubq_u8(low,neg));
                 const int scale=int(sc[g*2+h])-32;
-                for(int t=0;t<N;t++)acc[t]=vmlaq_n_s32(acc[t],dot(a,vld1q_s8(q[t*nb+b].q+32*g+16*h)),scale);
+                if constexpr(Fold){
+                    // Q3 code [-4,3] times signed scale [-32,31].
+                    // Only scale -32 can yield +128. Use original exact
+                    // int32 multiply for that entire group, never saturate.
+                    if(scale!=-32){
+                        const auto scaled=vmulq_s8(a,vdupq_n_s8(int8_t(scale)));
+                        for(int t=0;t<N;t++)acc[t]=dot_acc(acc[t],scaled,vld1q_s8(q[t*nb+b].q+32*g+16*h));
+                    }else for(int t=0;t<N;t++)acc[t]=vmlaq_n_s32(acc[t],dot(a,vld1q_s8(q[t*nb+b].q+32*g+16*h)),scale);
+                }else for(int t=0;t<N;t++)acc[t]=vmlaq_n_s32(acc[t],dot(a,vld1q_s8(q[t*nb+b].q+32*g+16*h)),scale);
             }
         }
         const float d=ggml_fp16_to_fp32(w[b].d);
         for(int t=0;t<N;t++)out[t]+=(d*q[t*nb+b].d)*vaddvq_s32(acc[t]);
     }
 }
-inline void tile(const Q3*w,const Q8*q,int nb,int count,float*out){
+template<bool Fold=false> inline void tile(const Q3*w,const Q8*q,int nb,int count,float*out){
     switch(count){
-    case 8:tile_impl<8>(w,q,nb,out);break;case 7:tile_impl<7>(w,q,nb,out);break;
-    case 6:tile_impl<6>(w,q,nb,out);break;case 5:tile_impl<5>(w,q,nb,out);break;
-    case 4:tile_impl<4>(w,q,nb,out);break;case 3:tile_impl<3>(w,q,nb,out);break;
-    case 2:tile_impl<2>(w,q,nb,out);break;case 1:tile_impl<1>(w,q,nb,out);break;
+    case 8:tile_impl<8,Fold>(w,q,nb,out);break;case 7:tile_impl<7,Fold>(w,q,nb,out);break;
+    case 6:tile_impl<6,Fold>(w,q,nb,out);break;case 5:tile_impl<5,Fold>(w,q,nb,out);break;
+    case 4:tile_impl<4,Fold>(w,q,nb,out);break;case 3:tile_impl<3,Fold>(w,q,nb,out);break;
+    case 2:tile_impl<2,Fold>(w,q,nb,out);break;case 1:tile_impl<1,Fold>(w,q,nb,out);break;
     }
 }
 // Decode each weight block once per output row rather than once for each
@@ -117,7 +131,8 @@ inline void compute(ggml_tensor* dst,int ith,int nth,void*user){
     const int width=(flags&1)?8:4;
     // Revisit the same small weight row while it is in L1, not the
     // entire matrix for each activation tile.
-    const bool reuse=(flags&4)&&tokens>8;
+    const bool folded=(flags&8)!=0;
+    const bool reuse=(flags&4)&&tokens>8&&!folded;
     if(reuse){
         float vals[256];
         for(int r=first;r<last;r++){
@@ -129,11 +144,21 @@ inline void compute(ggml_tensor* dst,int ith,int nth,void*user){
         for(int t=0;t<tokens;t+=width){
             const int count=std::min(width,tokens-t);
             float vals[8];
-            tile(reinterpret_cast<const Q3*>(static_cast<const char*>(w->data)+r*w->nb[1]),q.data()+size_t(t)*nb,nb,count,vals);
+            const auto* row=reinterpret_cast<const Q3*>(static_cast<const char*>(w->data)+r*w->nb[1]);
+            if(folded){
+                tile<true>(row,q.data()+size_t(t)*nb,nb,count,vals);
+                // A real-model arithmetic check on the first row of every
+                // worker's projection. A mismatch is an explicit test failure.
+                if(r==first){
+                    float reference[8];
+                    tile<false>(row,q.data()+size_t(t)*nb,nb,count,reference);
+                    if(std::memcmp(vals,reference,size_t(count)*sizeof(float))!=0)std::abort();
+                }
+            }else tile<false>(row,q.data()+size_t(t)*nb,nb,count,vals);
             for(int j=0;j<count;j++)reinterpret_cast<float*>(static_cast<char*>(dst->data)+(t+j)*dst->nb[1])[r]=vals[j];
         }
     }
-    if(ith==0){if(flags&2)audio_calls.fetch_add(1,std::memory_order_relaxed);else decoder_calls.fetch_add(1,std::memory_order_relaxed);}
+    if(ith==0){if(folded)folded_calls.fetch_add(1,std::memory_order_relaxed);if(flags&2)audio_calls.fetch_add(1,std::memory_order_relaxed);else decoder_calls.fetch_add(1,std::memory_order_relaxed);}
 }
 #endif
 inline ggml_tensor* mul(ggml_context* c,ggml_tensor*w,ggml_tensor*x){
@@ -145,7 +170,7 @@ inline ggml_tensor* mul(ggml_context* c,ggml_tensor*w,ggml_tensor*x){
        ggml_get_type_traits_cpu(GGML_TYPE_Q8_K)->from_float){
         ggml_tensor*args[]={w,x};++planned;
         const char* reuse=std::getenv("LIVECHINESE_Q3_REUSE_BLOCK");
-        return ggml_custom_4d(c,GGML_TYPE_F32,w->ne[1],x->ne[1],1,1,args,2,compute,GGML_N_TASKS_MAX,reinterpret_cast<void*>(uintptr_t(wide?1:0)|uintptr_t(audio?2:0)|uintptr_t(!audio&&reuse&&*reuse=='1'?4:0)));
+        return ggml_custom_4d(c,GGML_TYPE_F32,w->ne[1],x->ne[1],1,1,args,2,compute,GGML_N_TASKS_MAX,reinterpret_cast<void*>(uintptr_t(wide?1:0)|uintptr_t(audio?2:0)|uintptr_t(!audio&&reuse&&*reuse=='1'?4:0)|uintptr_t(fold_enabled()?8:0)));
     }
 #endif
     return ggml_mul_mat(c,w,x);

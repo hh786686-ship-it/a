@@ -4,7 +4,7 @@ import argparse, pathlib, tempfile, subprocess, tarfile, wave, json, re, os
 from benchmark_q3_transcript import normalize,edit_distance
 from benchmark_natural_mandarin import download
 def main():
-    p=argparse.ArgumentParser();p.add_argument("--model",required=True);p.add_argument("--probe",required=True);p.add_argument("--stream-probe");a=p.parse_args()
+    p=argparse.ArgumentParser();p.add_argument("--model",required=True);p.add_argument("--probe",required=True);p.add_argument("--stream-probe");p.add_argument("--architecture-audit",action="store_true");a=p.parse_args()
     with tempfile.TemporaryDirectory() as tmp:
         d=pathlib.Path(tmp);download("transcript/aishell_transcript_v0.8.txt",d/"labels")
         labels=dict(line.split(maxsplit=1) for line in (d/"labels").read_text().splitlines() if len(line.split(maxsplit=1))==2)
@@ -36,6 +36,54 @@ def main():
         if os.getenv("GITHUB_STEP_SUMMARY"):
             with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as f:f.write("\n"+json.dumps(summary)+"\n")
         if cer>.25:raise SystemExit("Recorded-speech absolute accuracy gate failed; do not promote optimized candidate")
+        if a.architecture_audit:
+            if not a.stream_probe:raise RuntimeError("architecture audit requires C ABI probe")
+            # Multiple natural-speech utterances in each ~8–12 s stream;
+            # do not split inside an original utterance or discard audio.
+            long_clips=[];long_refs=[]
+            for i in range(0,len(clips),2):
+                parts=[pathlib.Path(x).read_bytes() for x in clips[i:i+2]]
+                gap=bytes(16000*4//4)
+                if sum(map(len,parts))+len(gap)>12*16000*4:gap=b""
+                path=d/f"joined-{i}.pcm";path.write_bytes(gap.join(parts))
+                long_clips.append(str(path));long_refs.append("".join(refs[i:i+2]))
+            inputs=clips+long_clips;truth=refs+long_refs
+            baseline=None;control=None;qualified=[]
+            modes=("paced-base","preview320-8-bounded-audit","preview320-8-bounded-fold","preview320-8-bounded-last","preview320-8-bounded-fold-last")
+            for mode in modes:
+                proc=subprocess.run([a.stream_probe,a.model,mode,*inputs],text=True,stdout=subprocess.PIPE,stderr=None,timeout=1200)
+                print(proc.stdout,flush=True)
+                hyp=[normalize(line[7:]) for line in proc.stdout.splitlines() if line.startswith("STREAM ")]
+                profile=[line.split() for line in proc.stdout.splitlines() if line.startswith("STREAM_PROFILE ")]
+                stages=[list(map(float,line.split()[2:])) for line in proc.stdout.splitlines() if line.startswith("STAGES ")]
+                computes=[float(line.split()[2]) for line in proc.stdout.splitlines() if line.startswith("PACED_COMPUTE ")]
+                if proc.returncode or not (len(hyp)==len(profile)==len(stages)==len(computes)==len(truth)):
+                    if baseline is None:raise RuntimeError("architecture baseline failed")
+                    print(json.dumps({"mode":mode,"qualified":False,"reason":"incomplete or native failure"}));continue
+                rows=[]
+                for i,(r,h,row,st,compute) in enumerate(zip(truth,hyp,profile,stages,computes)):
+                    duration=os.path.getsize(inputs[i])/64
+                    first=None
+                    for line in proc.stdout.splitlines():
+                        if line.startswith("CAPTION "):
+                            _,idx,ms,caption=line.split(maxsplit=3)
+                            if int(idx)==i and normalize(caption).startswith(r[:2]):
+                                first=float(ms);break
+                    rows.append({"errors":edit_distance(r,h),"cer":edit_distance(r,h)/max(1,len(r)),"first_ms":first,"final_ms":max(0,float(row[4])-duration),"compute_rtf":compute/duration,"audio_ms":duration,"pcm_ok":int(row[3])==os.path.getsize(inputs[i])//4,"prefill_ms":st[2],"encoder_ms":st[1],"kv_reused":st[7],"kv_new":st[8],"fold_calls":st[19],"last_query_calls":st[20],"cache_hit_frames":st[21],"cache_total_frames":st[22],"cache_window_frames":st[23]})
+                if baseline is None:baseline=rows
+                if mode.endswith("-audit"):control=rows
+                accuracy=all(x["pcm_ok"] and x["errors"]<=b["errors"] and x["cer"]<=.25 for x,b in zip(rows,baseline))
+                activation=all(("-fold" not in mode or x["fold_calls"]>0) and ("-last" not in mode or x["last_query_calls"]>0) for x in rows)
+                parity=control is not None and all(x["errors"]<=b["errors"] for x,b in zip(rows,control))
+                faster=control is not None and all(x["prefill_ms"]<=b["prefill_ms"] for x,b in zip(rows,control))
+                meets_target=accuracy and activation and parity and faster and all(x["first_ms"] is not None and x["first_ms"]<=1000 and x["final_ms"]<=1000 and x["compute_rtf"]<=1 for x in rows)
+                info={"mode":mode,"accuracy":accuracy,"activation":activation,"no_worse_than_v059":parity,"prefill_no_regression":faster,"one_second_host_gate":meets_target,"rows":rows,"scope":"ARM64 host only; stitched continuous utterances; not A16"}
+                print(json.dumps(info),flush=True)
+                if os.getenv("GITHUB_STEP_SUMMARY"):
+                    with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as f:f.write("\n"+json.dumps(info)+"\n")
+                if meets_target and mode not in ("paced-base","preview320-8-bounded-audit"):qualified.append(mode)
+            if not qualified:raise SystemExit("NO architecture candidate met all accuracy, activation, real-time and 1-second host gates. Do not publish.")
+            return
         if a.stream_probe:
             # Configured 800ms / 2s or 4s queued chunks and final flush.
             subset=clips[::2];truth=refs[::2];baseline=None;baseline_ms=None
