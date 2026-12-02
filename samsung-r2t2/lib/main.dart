@@ -189,7 +189,7 @@ class CrispCaptionEngine implements CaptionEngine,CalibrationCadence {
   void close(){_hint.close();_stream?.close();_stream=null;session.close();}
 }
 
-CrispCaptionEngine openOriginal(Map message,{int step=800,int window=12000,int? nThreads,bool cache=false,bool greedy=false,bool preload=false,bool parallel=false,int gpuLayers=0,bool encoderGpu=false,bool batched=false,bool wide=false,bool encoderBatch=false,bool prune=false,bool gqa=false,bool coalesce=false,bool adaptive=false,bool tokenCache=false,bool reuseBlock=false,int previewTokens=0,bool warmHeader=false,bool boundedPreview=false,bool lastQuery=false,bool cpuKv=false}){
+CrispCaptionEngine openOriginal(Map message,{int step=800,int window=12000,int? nThreads,bool cache=false,bool greedy=false,bool preload=false,bool parallel=false,int gpuLayers=0,bool encoderGpu=false,bool batched=false,bool wide=false,bool encoderBatch=false,bool prune=false,bool gqa=false,bool coalesce=false,bool adaptive=false,bool tokenCache=false,bool reuseBlock=false,int previewTokens=0,bool warmHeader=false,bool boundedPreview=false,bool lastQuery=false,bool cpuKv=false,bool exactFinal=false}){
     final path=message['path'] as String,threads=message['threads'] as int? ?? 4;
     setNativeEnv('LIVECHINESE_Q3_BATCH_PREFILL',batched?'1':'0');
     setNativeEnv('LIVECHINESE_Q3_REUSE_BLOCK',reuseBlock?'1':'0');
@@ -197,6 +197,7 @@ CrispCaptionEngine openOriginal(Map message,{int step=800,int window=12000,int? 
     setNativeEnv('LIVECHINESE_PREVIEW_TOKENS',previewTokens.toString());
     setNativeEnv('LIVECHINESE_BOUNDED_PREVIEW',boundedPreview?'1':'0');
     setNativeEnv('LIVECHINESE_LAST_QUERY',lastQuery?'1':'0');
+    setNativeEnv('LIVECHINESE_EXACT_FINAL',exactFinal?'1':'0');
     setNativeEnv('LIVECHINESE_LAST_FFN',prune?'1':'0');
     setNativeEnv('LIVECHINESE_NATIVE_GQA',gqa?'1':'0');
     setNativeEnv('LIVECHINESE_COALESCE_BACKLOG',coalesce?'1':'0');
@@ -238,7 +239,8 @@ CrispCaptionEngine openOriginal(Map message,{int step=800,int window=12000,int? 
 class LiveCrispDriver implements CaptionEngine,CalibrationCadence {
   final CrispCaptionEngine raw;
   final int segmentMs;
-  LiveCrispDriver(this.raw,{this.segmentMs=8000});
+  final bool fixedSegments;
+  LiveCrispDriver(this.raw,{this.segmentMs=8000,this.fixedSegments=false});
   int samples=0;
   double gain=1,noiseFloor=0.0000001;
   String committed='',current='';
@@ -247,6 +249,15 @@ class LiveCrispDriver implements CaptionEngine,CalibrationCadence {
   @override void start(){raw.start();samples=0;gain=1;noiseFloor=0.0000001;committed='';current='';}
   @override String feed(Float32List pcm){
     if(pcm.isEmpty)return committed+current;
+    if(fixedSegments){
+      for(var off=0;off<pcm.length;){
+        final take=math.min(pcm.length-off,segmentMs*16-samples);
+        current=raw.feed(Float32List.sublistView(pcm,off,off+take));
+        samples+=take;off+=take;
+        if(samples==segmentMs*16){committed+=raw.finish();raw.start();samples=0;current='';}
+      }
+      return committed+current;
+    }
     double energy=0,peak=0;
     for(final v in pcm){energy+=v*v;peak=math.max(peak,v.abs());}
     final mean=energy/pcm.length;
@@ -278,8 +289,8 @@ LiveCrispDriver openOriginalConfig(Map message,Map config){
     nThreads:config['threads'] as int?,cache:config['cache']==true,greedy:config['greedy']==true,
     batched:config['batched']==true,wide:config['wide']==true,encoderBatch:config['encoderBatch']==true,parallel:config['parallel']==true,
     preload:config['preload']==true,gpuLayers:config['layers'] as int? ?? 0,encoderGpu:config['encoderGpu']==true,
-    prune:config['prune']==true,gqa:config['gqa']==true,coalesce:config['coalesce']==true,adaptive:config['adaptive']==true,tokenCache:config['tokenCache']==true,reuseBlock:config['reuseBlock']==true,previewTokens:config['previewTokens'] as int? ?? 0,warmHeader:config['warmHeader']==true,boundedPreview:config['boundedPreview']==true,lastQuery:config['lastQuery']==true,cpuKv:config['cpuKv']==true);
-  return LiveCrispDriver(raw,segmentMs:config['segment'] as int? ?? 8000);
+    prune:config['prune']==true,gqa:config['gqa']==true,coalesce:config['coalesce']==true,adaptive:config['adaptive']==true,tokenCache:config['tokenCache']==true,reuseBlock:config['reuseBlock']==true,previewTokens:config['previewTokens'] as int? ?? 0,warmHeader:config['warmHeader']==true,boundedPreview:config['boundedPreview']==true,lastQuery:config['lastQuery']==true,cpuKv:config['cpuKv']==true,exactFinal:config['exactFinal']==true);
+  return LiveCrispDriver(raw,segmentMs:config['segment'] as int? ?? 8000,fixedSegments:config['fixedSegments']==true);
 }
 
 List<CalibrationSample> calibrationFixtures(Map message){
@@ -347,8 +358,8 @@ Future<Map<String,dynamic>> selectIsolatedConfig(Map<String,dynamic> message,voi
   final path=message['path'] as String;
   final stat=await File(path).stat();
   final key=jsonEncode([q3Hash,stat.size,stat.modified.millisecondsSinceEpoch,Platform.operatingSystemVersion,threads,message['compact'],message['flash'],message['calibrationReferences'],for(final b in (message['calibration'] as List).cast<Uint8List>())sha256.convert(b).toString()]);
-  final file=File('$path.calibration-v60-${exhaustive?"exhaustive":"quick"}.json');
-  final journal=File('$path.calibration-v60-trial.json');
+  final file=File('$path.calibration-v61-${exhaustive?"exhaustive":"quick"}.json');
+  final journal=File('$path.calibration-v61-trial.json');
   final blocked=<String>{};
   try{final prev=jsonDecode(await journal.readAsString()) as Map;if(prev['key']==key)blocked.addAll((prev['blocked'] as List).cast<String>());}catch(_){}
   final candidates=<Map<String,dynamic>>[
@@ -358,6 +369,8 @@ Future<Map<String,dynamic>> selectIsolatedConfig(Map<String,dynamic> message,voi
     {'name':'Adaptive packed fused cached','kv':'f16','gqa':true,'prune':true,'batched':true,'wide':true,'greedy':true,'cache':true,'adaptive':true},
     {'name':'Bounded preview 320 ms','kv':'f16','threads':4,'gqa':true,'prune':true,'batched':true,'wide':true,'greedy':true,'cache':true,'adaptive':true,'step':320,'previewTokens':8,'boundedPreview':true},
     {'name':'Bounded preview 320 ms short segment','kv':'f16','threads':4,'gqa':true,'prune':true,'batched':true,'wide':true,'greedy':true,'cache':true,'adaptive':true,'step':320,'previewTokens':8,'boundedPreview':true,'segment':4000},
+    for(final segment in [4000,8000])
+      {'name':'Deterministic $segment ms full final','kv':'f16','threads':4,'gqa':true,'prune':true,'batched':true,'wide':true,'greedy':true,'cache':true,'adaptive':true,'step':320,'previewTokens':8,'boundedPreview':true,'segment':segment,'fixedSegments':true,'exactFinal':true},
     {'name':'Encoder Q3 activation trial','kv':'f16','threads':4,'gqa':true,'prune':true,'batched':true,'wide':true,'greedy':true,'cache':true,'adaptive':true,'step':320,'previewTokens':8,'encoderBatch':true},
     {'name':'Last-query pruned prefill','kv':'f16','threads':4,'gqa':true,'prune':true,'batched':true,'wide':true,'greedy':true,'cache':true,'adaptive':true,'step':320,'previewTokens':8,'boundedPreview':true,'lastQuery':true},
     for(final layers in [2,8,16])
@@ -418,7 +431,7 @@ Future<Map<String,dynamic>> selectIsolatedConfig(Map<String,dynamic> message,voi
   CalibrationResult? baseline,best;
   Map<String,dynamic> winner=candidates.first;
   final report=<Map<String,dynamic>>[];
-  final reportFile=File('$path.calibration-v60-report.json');
+  final reportFile=File('$path.calibration-v61-report.json');
   for(var i=0;i<candidates.length;i++){
     final config=candidates[i],name=config['name'] as String;
     if(blocked.contains(name)&&i!=0){report.add({'name':name,'status':'previous crash/timeout'});continue;}
@@ -566,6 +579,7 @@ void recognitionWorker(SendPort parent) async {
         setNativeEnv('LIVECHINESE_PREVIEW_TOKENS','0');
         setNativeEnv('LIVECHINESE_BOUNDED_PREVIEW','0');
         setNativeEnv('LIVECHINESE_LAST_QUERY','0');
+        setNativeEnv('LIVECHINESE_EXACT_FINAL','0');
         setNativeEnv('LIVECHINESE_LAST_FFN','0');
         setNativeEnv('LIVECHINESE_NATIVE_GQA','0');
         setNativeEnv('LIVECHINESE_COALESCE_BACKLOG','0');
@@ -1530,7 +1544,7 @@ class _LiveCaptionsState extends State<LiveCaptions> {
           ElevatedButton(onPressed: _toggleMic,
             child: Text(_listening ? 'Stop listening' : '3. Start listening')),
           TextButton(onPressed: () async {
-            try{final model=await _modelPath();final f=File('${model.path}.calibration-v60-report.json');
+            try{final model=await _modelPath();final f=File('${model.path}.calibration-v61-report.json');
               final report=await f.exists()?await f.readAsString():'No completed calibration report';
               await Clipboard.setData(ClipboardData(text:'Active: $_activeBackend · thermal $_thermal\n$_nativeTiming\nRecent native calls: ${_nativeHistory.join(' | ')}\nLast decode: ${_decodeMs}ms · queued: ${_queuedBytes/32000}s\n$report'));
               if(mounted)setState(()=>_status='Performance report copied');

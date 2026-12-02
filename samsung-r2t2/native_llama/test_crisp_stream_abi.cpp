@@ -15,7 +15,7 @@ extern "C" double livechinese_stream_profile(int);
 int main(int argc,char**argv){
     if(argc<4)return 2;
     const std::string mode=argv[2];
-    if(mode!="base"&&mode!="packed"&&mode!="coalesced"&&mode!="adaptive"&&mode!="blockreuse"&&mode!="paced-base"&&mode!="paced-adaptive"&&mode!="preview320-4"&&mode!="preview480-8"&&mode!="preview640-8"&&mode!="preview160-4"&&mode!="preview320-4-warm"&&mode!="preview160-4-warm"&&mode!="preview320-8-bounded"&&mode!="preview320-8-bounded-last")return 2;
+    if(mode!="base"&&mode!="packed"&&mode!="coalesced"&&mode!="adaptive"&&mode!="blockreuse"&&mode!="paced-base"&&mode!="paced-adaptive"&&mode!="preview320-4"&&mode!="preview480-8"&&mode!="preview640-8"&&mode!="preview160-4"&&mode!="preview320-4-warm"&&mode!="preview160-4-warm"&&mode!="preview320-8-bounded"&&mode!="preview320-8-bounded-last"&&mode!="preview320-8-bounded-final")return 2;
     const bool paced=mode=="paced-base"||mode=="paced-adaptive"||mode.find("preview")==0;
     const bool opt=mode!="base"&&mode!="paced-base";
     const bool preview=mode.find("preview")==0;
@@ -24,6 +24,7 @@ int main(int argc,char**argv){
     setenv("LIVECHINESE_PREVIEW_TOKENS",std::to_string(cap).c_str(),1);
     setenv("LIVECHINESE_BOUNDED_PREVIEW",mode.find("-bounded")!=std::string::npos?"1":"0",1);
     setenv("LIVECHINESE_LAST_QUERY",mode.find("-last")!=std::string::npos?"1":"0",1);
+    setenv("LIVECHINESE_EXACT_FINAL",mode.find("-final")!=std::string::npos?"1":"0",1);
     setenv("CRISP_AUDIO_WINDOWED_ATTN","1",1);
     setenv("LIVECHINESE_ACOUSTIC_CACHE","1",1);
     setenv("CRISPASR_GGUF_MMAP","1",1);

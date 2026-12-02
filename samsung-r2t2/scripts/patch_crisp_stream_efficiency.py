@@ -112,3 +112,6 @@ edit("../crisp_audio/src/audio_tower.cpp", "float* crisp_audio_encode(struct cri
 edit("../crisp_audio/src/audio_tower.cpp", "    if (keep) result.assign(ctx->lc_encoded.begin(), ctx->lc_encoded.begin() + (size_t)(keep/win)*per*dim);", "    if (keep) { lc_audio_cached_frames+=keep; result.assign(ctx->lc_encoded.begin(), ctx->lc_encoded.begin() + (size_t)(keep/win)*per*dim); }")
 edit("crispasr_c_api.cpp", "extern \"C\" unsigned long lc_audio_q3_calls();", "extern \"C\" unsigned long lc_audio_q3_calls();\nextern \"C\" unsigned long lc_audio_cache_frames();")
 edit("crispasr_c_api.cpp", "    if(i==18)return lc_qwen3_decoder_stat(10);", "    if(i==18)return lc_qwen3_decoder_stat(10);\n    if(i==19)return lc_audio_cache_frames();")
+
+# Opt-in full-budget final decode independent of previous interim token limits.
+edit("crispasr_c_api.cpp", "if(revise&&state->lc_preview_limited&&state->pending.empty()&&!state->algorithm.audio_accum.empty()){", "if(revise&&(state->lc_preview_limited||(std::getenv(\"LIVECHINESE_EXACT_FINAL\")&&*std::getenv(\"LIVECHINESE_EXACT_FINAL\")=='1'))&&state->pending.empty()&&!state->algorithm.audio_accum.empty()){")
