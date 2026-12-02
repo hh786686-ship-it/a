@@ -15,7 +15,7 @@ extern "C" double livechinese_stream_profile(int);
 int main(int argc,char**argv){
     if(argc<4)return 2;
     const std::string mode=argv[2];
-    if(mode!="base"&&mode!="packed"&&mode!="coalesced"&&mode!="adaptive"&&mode!="blockreuse"&&mode!="paced-base"&&mode!="paced-adaptive"&&mode!="preview320-4"&&mode!="preview480-8"&&mode!="preview640-8"&&mode!="preview160-4"&&mode!="preview320-4-warm"&&mode!="preview160-4-warm"&&mode!="preview320-8-bounded"&&mode!="preview320-8-bounded-audit"&&mode!="preview320-8-bounded-fold"&&mode!="preview320-8-bounded-last"&&mode!="preview320-8-bounded-fold-last"&&mode!="backend-cpu-base"&&mode!="backend-gpu-encoder-old"&&mode!="backend-gpu-encoder-isolated"&&mode!="backend-gpu-decoder-4"&&mode!="backend-gpu-both-4"&&mode!="preview320-8-bounded-lane"&&mode!="preview320-8-bounded-q8"&&mode!="preview320-8-bounded-lane-q8")return 2;
+    if(mode!="base"&&mode!="packed"&&mode!="coalesced"&&mode!="adaptive"&&mode!="blockreuse"&&mode!="paced-base"&&mode!="paced-adaptive"&&mode!="preview320-4"&&mode!="preview480-8"&&mode!="preview640-8"&&mode!="preview160-4"&&mode!="preview320-4-warm"&&mode!="preview160-4-warm"&&mode!="preview320-8-bounded"&&mode!="preview320-8-bounded-audit"&&mode!="preview320-8-bounded-fold"&&mode!="preview320-8-bounded-last"&&mode!="preview320-8-bounded-fold-last"&&mode!="backend-cpu-base"&&mode!="backend-gpu-encoder-old"&&mode!="backend-gpu-encoder-isolated"&&mode!="backend-gpu-decoder-4"&&mode!="backend-gpu-both-4"&&mode!="preview320-8-bounded-lane"&&mode!="preview320-8-bounded-q8"&&mode!="preview320-8-bounded-lane-q8"&&mode!="preview320-8-bounded-lane-final"&&mode!="preview160-4-bounded-lane-final-warm"&&mode!="preview320-8-bounded-lane-final-fused")return 2;
     const bool backend_test=mode.find("backend-")==0;
     const bool paced=mode=="paced-base"||mode=="paced-adaptive"||mode.find("preview")==0||backend_test;
     const bool opt=mode!="base"&&mode!="paced-base"&&!backend_test;
@@ -32,7 +32,9 @@ int main(int argc,char**argv){
     setenv("LIVECHINESE_Q3_FOLD_SCALE",mode.find("-fold")!=std::string::npos?"1":"0",1);
     setenv("LIVECHINESE_LAST_QUERY",mode.find("-last")!=std::string::npos?"1":"0",1);
     setenv("LIVECHINESE_Q3_LANE",mode.find("-lane")!=std::string::npos?"1":"0",1);
-    setenv("LIVECHINESE_Q8_ENCODER",mode.find("-q8")!=std::string::npos?"1":"0",1);
+    setenv("LIVECHINESE_Q8_ENCODER","0",1);
+    setenv("LIVECHINESE_EXACT_FINAL",mode.find("-final")!=std::string::npos?"1":"0",1);
+    setenv("LIVECHINESE_FUSED_PROMPT",mode.find("-fused")!=std::string::npos?"1":"0",1);
     const bool audit=mode.find("-audit")!=std::string::npos||mode.find("-fold")!=std::string::npos||mode.find("-last")!=std::string::npos||mode.find("-lane")!=std::string::npos||mode.find("-q8")!=std::string::npos;
     for(auto key:{"LIVECHINESE_INCREMENTAL_MEL","LIVECHINESE_SIMD_MEL","LIVECHINESE_ACOUSTIC_GRAPH_CACHE","LIVECHINESE_INCREMENTAL_CONV"})setenv(key,audit?"1":"0",1);
     setenv("CRISP_AUDIO_WINDOWED_ATTN","1",1);
@@ -71,7 +73,7 @@ int main(int argc,char**argv){
         if(!stream)return 6;
         char text[32768]={};double t0=0,t1=0;int64_t counter=0;
         const double before=livechinese_stream_profile(14),calls=livechinese_stream_profile(5),block=livechinese_stream_profile(18);
-        double stages[28];for(int k=0;k<28;k++)stages[k]=livechinese_stream_profile(k);
+        double stages[29];for(int k=0;k<29;k++)stages[k]=livechinese_stream_profile(k);
         const auto start=std::chrono::steady_clock::now();
         // First microphone chunk, then configured two- or four-second queued chunks. All samples
         // are delivered in order; no dropping even if processing falls behind.
@@ -97,7 +99,7 @@ int main(int argc,char**argv){
         if(crispasr_stream_get_text(stream.get(),text,sizeof(text),&t0,&t1,&counter)<=0)return 9;
         if(paced){std::cout<<"CAPTION "<<i-3<<" "<<elapsed()<<" "<<text<<"\n";std::cout<<"PACED_COMPUTE "<<i-3<<" "<<compute<<"\n";}
         std::cout<<"STREAM "<<text<<"\n";
-        std::cout<<"STAGES "<<i-3;for(int k=0;k<28;k++)std::cout<<" "<<(k==23?livechinese_stream_profile(k):livechinese_stream_profile(k)-stages[k]);std::cout<<"\n";
+        std::cout<<"STAGES "<<i-3;for(int k=0;k<29;k++)std::cout<<" "<<(k==23?livechinese_stream_profile(k):livechinese_stream_profile(k)-stages[k]);std::cout<<"\n";
         std::cout<<"STREAM_PROFILE "<<mode<<" "<<i-3<<" "<<off<<" "
           <<std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count()<<" "
           <<livechinese_stream_profile(5)-calls<<" "<<livechinese_stream_profile(14)-before<<" "<<livechinese_stream_profile(18)-block<<"\n";
