@@ -164,7 +164,7 @@ inline void compute(ggml_tensor* dst,int ith,int nth,void*user){
 inline ggml_tensor* mul(ggml_context* c,ggml_tensor*w,ggml_tensor*x){
 #if defined(__aarch64__) && defined(__linux__)
     if(enabled&&w&&x&&w->type==GGML_TYPE_Q3_K&&x->type==GGML_TYPE_F32&&
-       w->buffer&&w->data&&ggml_backend_buft_is_host(ggml_backend_buffer_get_type(w->buffer))&&
+       w->buffer&&w->data&&ggml_backend_buffer_get_type(w->buffer)==ggml_backend_cpu_buffer_type()&&
        ggml_is_contiguous(w)&&x->nb[0]==sizeof(float)&&x->nb[1]>=size_t(x->ne[0])*sizeof(float)&&w->ne[0]==x->ne[0]&&w->ne[0]%256==0&&
        w->ne[2]==1&&w->ne[3]==1&&x->ne[2]==1&&x->ne[3]==1&&x->ne[1]>=4&&x->ne[1]<=256&&
        ggml_get_type_traits_cpu(GGML_TYPE_Q8_K)->from_float){

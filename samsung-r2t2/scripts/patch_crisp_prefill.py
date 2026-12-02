@@ -31,7 +31,8 @@ edit("qwen3_asr.cpp","if (!ctx->params.use_gpu && ctx->lc_prompt_dim == dim) {",
 # Honor explicit placement for the separate audio tower.
 edit("qwen3_asr.cpp","    p.use_gpu = ctx->params.use_gpu;",
     """    const char* encoder_gpu=std::getenv("LIVECHINESE_ENCODER_GPU");
-    p.use_gpu = ctx->params.use_gpu && (!encoder_gpu || *encoder_gpu!='0');""")
+    const char* isolated=std::getenv("LIVECHINESE_ENCODER_INDEPENDENT");
+    p.use_gpu = isolated&&*isolated=='1'&&encoder_gpu ? *encoder_gpu=='1' : ctx->params.use_gpu && (!encoder_gpu || *encoder_gpu!='0');""")
 
 # Apply the same lossless packed Q3 matrix kernel to eligible encoder
 # projections only. Other quantization types and opaque/GPU weights fall back.

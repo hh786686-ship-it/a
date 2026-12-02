@@ -1,0 +1,64 @@
+name: Audit independent encoder Vulkan and CPU repacking
+on:
+  workflow_dispatch:
+  push:
+    branches: [r2t2-v060-backend-audit]
+permissions:
+  contents: read
+jobs:
+  backend:
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: [vulkan, repack]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare original model and audio
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-18 llvm-18 ninja-build espeak-ng ffmpeg
+          if [[ '${{ matrix.backend }}' == 'vulkan' ]]; then sudo apt-get install -y glslc glslang-tools spirv-tools libvulkan-dev spirv-headers mesa-vulkan-drivers vulkan-tools; fi
+          git clone --depth 1 --branch v0.8.55 --recurse-submodules --shallow-submodules https://github.com/CrispStrobe/CrispASR.git /tmp/crisp
+          python3 samsung-r2t2/scripts/tune_qwen3.py /tmp/crisp
+          python3 samsung-r2t2/scripts/patch_crisp_greedy.py /tmp/crisp
+          python3 samsung-r2t2/scripts/patch_crisp_profile.py /tmp/crisp
+          cp samsung-r2t2/native_llama/crisp_q3_prefill.h /tmp/crisp/src/core/lc_q3_prefill.h
+          mkdir -p /tmp/crisp/crisp_audio/src/core
+          cp samsung-r2t2/native_llama/crisp_q3_prefill.h /tmp/crisp/crisp_audio/src/core/lc_q3_prefill.h
+          python3 samsung-r2t2/scripts/patch_crisp_prefill.py /tmp/crisp
+          python3 samsung-r2t2/scripts/patch_crisp_stream_efficiency.py /tmp/crisp
+          python3 samsung-r2t2/scripts/patch_incremental_mel.py /tmp/crisp
+          python3 samsung-r2t2/scripts/patch_acoustic_graph_cache.py /tmp/crisp
+          python3 samsung-r2t2/scripts/patch_incremental_conv.py /tmp/crisp
+          python3 samsung-r2t2/scripts/patch_fft_twiddles.py /tmp/crisp
+          python3 samsung-r2t2/scripts/patch_simd_mel.py /tmp/crisp
+          cp samsung-r2t2/native_llama/test_crisp_greedy.cpp /tmp/crisp/lc_greedy_test.cpp
+          cp samsung-r2t2/native_llama/test_crisp_stream_abi.cpp /tmp/crisp/lc_stream_abi_test.cpp
+          printf '\nadd_executable(lc_stream_abi_test lc_stream_abi_test.cpp)\ntarget_include_directories(lc_stream_abi_test PRIVATE include)\ntarget_link_libraries(lc_stream_abi_test PRIVATE crispasr-lib)\n' >> /tmp/crisp/CMakeLists.txt
+          printf '\nadd_executable(lc_greedy_test lc_greedy_test.cpp)\ntarget_link_libraries(lc_greedy_test PRIVATE qwen3_asr)\n' >> /tmp/crisp/CMakeLists.txt
+          curl -fL --retry 3 https://github.com/hh786686-ship-it/a/releases/download/samsung-r2t2-a16-v0.24.0/confucius4-r2t2-q3_k.gguf -o /tmp/original.gguf
+          echo '95f7fb5d4d2d52abbfbb86157a7cbdff0ac58be4c983a3fb40c89fbe0fcf86cb  /tmp/original.gguf' | sha256sum -c -
+          if [[ "$GITHUB_REF_NAME" == 'r2t2-v060-architecture-audit' ]]; then python3 samsung-r2t2/scripts/audit_gguf_types.py /tmp/original.gguf | tee -a "$GITHUB_STEP_SUMMARY"; fi
+          espeak-ng -v cmn -w /tmp/one.wav '你好，今天天气很好。'
+          espeak-ng -v cmn -w /tmp/two.wav '我们一起学习中文。明天早上见。'
+          for n in one two; do ffmpeg -v error -i /tmp/$n.wav -ar 16000 -ac 1 -f f32le /tmp/$n.pcm; done
+      - name: Build isolated backend diagnostic
+        run: |
+          set -euo pipefail
+          flags=()
+          if [[ '${{ matrix.backend }}' == 'vulkan' ]]; then
+            vulkaninfo --summary || true
+            git clone --depth 1 --branch v1.4.328 https://github.com/KhronosGroup/Vulkan-Headers.git /tmp/vulkan-headers
+            flags+=(-DGGML_VULKAN=ON -DGGML_CPU_REPACK=OFF -DVulkan_INCLUDE_DIR=/tmp/vulkan-headers/include "-DVulkan_GLSLC_EXECUTABLE=$(command -v glslc)")
+          else
+            flags+=(-DGGML_VULKAN=OFF -DGGML_CPU_REPACK=ON)
+          fi
+          cmake -S /tmp/crisp -B /tmp/crisp/build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang-18 -DCMAKE_CXX_COMPILER=clang++-18 -DBUILD_SHARED_LIBS=OFF -DCRISPASR_BUILD_TESTS=OFF -DCRISPASR_BUILD_EXAMPLES=OFF -DCRISPASR_BUILD_SERVER=OFF "${flags[@]}"
+          cmake --build /tmp/crisp/build --target lc_stream_abi_test -j 2
+      - name: Run isolated backend comparisons
+        run: |
+          set -euo pipefail
+          stream=$(find /tmp/crisp/build -name lc_stream_abi_test -type f -perm -u+x | head -1)
+          python3 samsung-r2t2/scripts/audit_backend_placement.py "$stream" /tmp/original.gguf '${{ matrix.backend }}' /tmp/one.pcm /tmp/two.pcm

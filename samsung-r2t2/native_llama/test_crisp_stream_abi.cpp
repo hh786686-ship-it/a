@@ -15,9 +15,15 @@ extern "C" double livechinese_stream_profile(int);
 int main(int argc,char**argv){
     if(argc<4)return 2;
     const std::string mode=argv[2];
-    if(mode!="base"&&mode!="packed"&&mode!="coalesced"&&mode!="adaptive"&&mode!="blockreuse"&&mode!="paced-base"&&mode!="paced-adaptive"&&mode!="preview320-4"&&mode!="preview480-8"&&mode!="preview640-8"&&mode!="preview160-4"&&mode!="preview320-4-warm"&&mode!="preview160-4-warm"&&mode!="preview320-8-bounded"&&mode!="preview320-8-bounded-audit"&&mode!="preview320-8-bounded-fold"&&mode!="preview320-8-bounded-last"&&mode!="preview320-8-bounded-fold-last")return 2;
-    const bool paced=mode=="paced-base"||mode=="paced-adaptive"||mode.find("preview")==0;
-    const bool opt=mode!="base"&&mode!="paced-base";
+    if(mode!="base"&&mode!="packed"&&mode!="coalesced"&&mode!="adaptive"&&mode!="blockreuse"&&mode!="paced-base"&&mode!="paced-adaptive"&&mode!="preview320-4"&&mode!="preview480-8"&&mode!="preview640-8"&&mode!="preview160-4"&&mode!="preview320-4-warm"&&mode!="preview160-4-warm"&&mode!="preview320-8-bounded"&&mode!="preview320-8-bounded-audit"&&mode!="preview320-8-bounded-fold"&&mode!="preview320-8-bounded-last"&&mode!="preview320-8-bounded-fold-last"&&mode!="backend-cpu-base"&&mode!="backend-gpu-encoder-old"&&mode!="backend-gpu-encoder-isolated"&&mode!="backend-gpu-decoder-4"&&mode!="backend-gpu-both-4")return 2;
+    const bool backend_test=mode.find("backend-")==0;
+    const bool paced=mode=="paced-base"||mode=="paced-adaptive"||mode.find("preview")==0||backend_test;
+    const bool opt=mode!="base"&&mode!="paced-base"&&!backend_test;
+    const bool encoder_gpu=mode=="backend-gpu-encoder-old"||mode=="backend-gpu-encoder-isolated"||mode=="backend-gpu-both-4";
+    const bool decoder_gpu=mode=="backend-gpu-decoder-4"||mode=="backend-gpu-both-4";
+    setenv("LIVECHINESE_ENCODER_GPU",encoder_gpu?"1":"0",1);
+    setenv("LIVECHINESE_ENCODER_INDEPENDENT",mode=="backend-gpu-encoder-isolated"?"1":"0",1);
+    setenv("LIVECHINESE_GPU_PREFIX","0",1);
     const bool preview=mode.find("preview")==0;
     const int step=preview?std::stoi(mode.substr(7,3)):800;
     const int cap=preview?std::stoi(mode.substr(11)):0;
@@ -38,7 +44,7 @@ int main(int argc,char**argv){
     setenv("LIVECHINESE_COALESCE_BACKLOG",(mode=="coalesced"||mode=="blockreuse")?"1":"0",1);
     setenv("LIVECHINESE_Q3_REUSE_BLOCK",mode=="blockreuse"?"1":"0",1);
     setenv("LIVECHINESE_ADAPTIVE_CADENCE",(mode=="adaptive"||mode=="paced-adaptive"||preview)?"1":"0",1);
-    crispasr_open_params_v1 p{};p.abi_version=2;p.n_threads=4;p.use_gpu=0;p.n_gpu_layers=0;
+    crispasr_open_params_v1 p{};p.abi_version=2;p.n_threads=4;p.use_gpu=decoder_gpu||mode=="backend-gpu-encoder-old";p.n_gpu_layers=decoder_gpu?4:0;
     std::unique_ptr<crispasr_session,decltype(&crispasr_session_close)> session(
         crispasr_session_open_with_params(argv[1],"qwen3",&p),crispasr_session_close);
     if(!session)return 3;
