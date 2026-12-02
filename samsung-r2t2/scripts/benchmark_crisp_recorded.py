@@ -49,7 +49,7 @@ def main():
                 long_clips.append(str(path));long_refs.append("".join(refs[i:i+2]))
             inputs=clips+long_clips;truth=refs+long_refs
             baseline=None;control=None;qualified=[]
-            modes=("paced-base","preview320-8-bounded-audit","preview320-8-bounded-fold","preview320-8-bounded-last","preview320-8-bounded-fold-last")
+            modes=("paced-base","preview320-8-bounded-audit","preview320-8-bounded-lane","preview320-8-bounded-q8","preview320-8-bounded-lane-q8")
             for mode in modes:
                 proc=subprocess.run([a.stream_probe,a.model,mode,*inputs],text=True,stdout=subprocess.PIPE,stderr=None,timeout=1200)
                 print(proc.stdout,flush=True)
@@ -69,13 +69,13 @@ def main():
                             _,idx,ms,caption=line.split(maxsplit=3)
                             if int(idx)==i and normalize(caption).startswith(r[:2]):
                                 first=float(ms);break
-                    rows.append({"errors":edit_distance(r,h),"cer":edit_distance(r,h)/max(1,len(r)),"first_ms":first,"final_ms":max(0,float(row[4])-duration),"compute_rtf":compute/duration,"audio_ms":duration,"pcm_ok":int(row[3])==os.path.getsize(inputs[i])//4,"prefill_ms":st[2],"encoder_ms":st[1],"kv_reused":st[7],"kv_new":st[8],"fold_calls":st[19],"last_query_calls":st[20],"cache_hit_frames":st[21],"cache_total_frames":st[22],"cache_window_frames":st[23]})
+                    rows.append({"errors":edit_distance(r,h),"cer":edit_distance(r,h)/max(1,len(r)),"first_ms":first,"final_ms":max(0,float(row[4])-duration),"compute_rtf":compute/duration,"audio_ms":duration,"pcm_ok":int(row[3])==os.path.getsize(inputs[i])//4,"prefill_ms":st[2],"encoder_ms":st[1],"kv_reused":st[7],"kv_new":st[8],"fold_calls":st[19],"last_query_calls":st[20],"cache_hit_frames":st[21],"cache_total_frames":st[22],"cache_window_frames":st[23],"lane_calls":st[26],"q8_encoder_calls":st[27]})
                 if baseline is None:baseline=rows
                 if mode.endswith("-audit"):control=rows
                 accuracy=all(x["pcm_ok"] and x["errors"]<=b["errors"] and x["cer"]<=.25 for x,b in zip(rows,baseline))
-                activation=all(("-fold" not in mode or x["fold_calls"]>0) and ("-last" not in mode or x["last_query_calls"]>0) for x in rows)
+                activation=all(("-fold" not in mode or x["fold_calls"]>0) and ("-last" not in mode or x["last_query_calls"]>0) and ("-lane" not in mode or x["lane_calls"]>0) and ("-q8" not in mode or x["q8_encoder_calls"]>0) for x in rows)
                 parity=control is not None and all(x["errors"]<=b["errors"] for x,b in zip(rows,control))
-                faster=control is not None and all(x["prefill_ms"]<=b["prefill_ms"] for x,b in zip(rows,control))
+                faster=control is not None and all(x["prefill_ms"]+x["encoder_ms"]<=b["prefill_ms"]+b["encoder_ms"] for x,b in zip(rows,control))
                 meets_target=accuracy and activation and parity and faster and all(x["first_ms"] is not None and x["first_ms"]<=1000 and x["final_ms"]<=1000 and x["compute_rtf"]<=1 for x in rows)
                 info={"mode":mode,"accuracy":accuracy,"activation":activation,"no_worse_than_v059":parity,"prefill_no_regression":faster,"one_second_host_gate":meets_target,"rows":rows,"scope":"ARM64 host only; stitched continuous utterances; not A16"}
                 print(json.dumps(info),flush=True)

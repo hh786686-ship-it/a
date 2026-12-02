@@ -120,3 +120,9 @@ edit("qwen3_asr.cpp","return i==11?lc_prefill::folded_calls.load(std::memory_ord
 edit("../crisp_audio/src/audio_tower.cpp","extern \"C\" unsigned long lc_audio_cache_stat(int i){","extern \"C\" unsigned long lc_audio_gpu_stat(){return lc_prefill::gpu_audio_matmuls.load(std::memory_order_relaxed);}\nextern \"C\" unsigned long lc_audio_cache_stat(int i){")
 edit("crispasr_c_api.cpp","extern \"C\" unsigned long lc_audio_cache_stat(int);","extern \"C\" unsigned long lc_audio_cache_stat(int);\nextern \"C\" unsigned long lc_audio_gpu_stat();")
 edit("crispasr_c_api.cpp","    if(i>=21&&i<=23)return lc_audio_cache_stat(i-21);","    if(i>=21&&i<=23)return lc_audio_cache_stat(i-21);\n    if(i==24)return lc_audio_gpu_stat();\n    if(i==25)return lc_qwen3_decoder_stat(13);")
+
+# v0.61 model-specific Q8 encoder and lane-packed Q3 decoder counters.
+edit("qwen3_asr.cpp","return i==13?lc_prefill::gpu_decoder_matmuls.load(std::memory_order_relaxed):","return i==14?lc_prefill::lane_calls.load(std::memory_order_relaxed):i==13?lc_prefill::gpu_decoder_matmuls.load(std::memory_order_relaxed):")
+edit("../crisp_audio/src/audio_tower.cpp","extern \"C\" unsigned long lc_audio_gpu_stat(){","extern \"C\" unsigned long lc_audio_q8_stat(){return lc_prefill::q8_audio_calls.load(std::memory_order_relaxed);}\nextern \"C\" unsigned long lc_audio_gpu_stat(){")
+edit("crispasr_c_api.cpp","extern \"C\" unsigned long lc_audio_gpu_stat();","extern \"C\" unsigned long lc_audio_gpu_stat();\nextern \"C\" unsigned long lc_audio_q8_stat();")
+edit("crispasr_c_api.cpp","    if(i==25)return lc_qwen3_decoder_stat(13);","    if(i==25)return lc_qwen3_decoder_stat(13);\n    if(i==26)return lc_qwen3_decoder_stat(14);\n    if(i==27)return lc_audio_q8_stat();")
