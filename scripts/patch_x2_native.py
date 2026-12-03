@@ -1,0 +1,82 @@
+from pathlib import Path
+p=Path("crisp/src/voxtral4b.cpp")
+s=p.read_text()
+def edit(a,b):
+    global s
+    assert s.count(a)==1,(a,s.count(a))
+    s=s.replace(a,b,1)
+edit("    ggml_context* ctx = nullptr;\n    ggml_backend_buffer_t buf = nullptr;","    std::vector<float> x2_language;\n    ggml_context* ctx = nullptr;\n    ggml_backend_buffer_t buf = nullptr;")
+edit('    l.output_norm_w = require("output_norm.weight");','''    l.output_norm_w = require("output_norm.weight");
+    if (auto* tag = get("x2.language_tag.weight")) {
+        if (tag->type != GGML_TYPE_F32 || tag->ne[0] != model.hparams.llm_d_model || tag->ne[1] != 3)
+            return false;
+        model.x2_language.resize(model.hparams.llm_d_model);
+        ggml_backend_tensor_get(tag, model.x2_language.data(), 0, model.x2_language.size()*sizeof(float));
+    }''')
+edit("    ctx->ada_scales = voxtral4b_compute_ada_scales(ctx, ctx->delay_tokens);","""    ctx->ada_scales = voxtral4b_compute_ada_scales(ctx, ctx->delay_tokens);
+    if (!ctx->model.x2_language.empty())
+        std::fill(ctx->ada_scales.begin(), ctx->ada_scales.end(), 1.0f);""")
+edit("    bool kv_initialised;","    bool kv_initialised;\n    bool x2_flushed = false;")
+edit("static int vox_stream_maybe_prefill(voxtral4b_stream* s) {","""// X2 adaptive interleaving: audio frames and text tokens occupy separate KV positions.
+static int x2_forward(voxtral4b_stream* s, const float* embedding) {
+    if (s->decode_n_past >= 1024) return -1;
+    const auto& tag = s->ctx->model.x2_language;
+    std::vector<float> input(embedding, embedding + tag.size());
+    for (size_t i=0; i<tag.size(); ++i) input[i] += tag[i];
+    int n=0, vocab=0;
+    float* logits=voxtral4b_run_llm_kv(s->ctx,input.data(),1,s->decode_n_past,&n,&vocab);
+    if (!logits || vocab<=0) { std::free(logits); return -1; }
+    int best=int(std::max_element(logits,logits+vocab)-logits);
+    std::free(logits);
+    ++s->decode_n_past;
+    ++s->decode_steps_done;
+    return best;
+}
+static int x2_token(voxtral4b_stream* s, int32_t id) {
+    float* emb=voxtral4b_embed_tokens(s->ctx,&id,1);
+    if (!emb) return -1;
+    int next=x2_forward(s,emb);
+    std::free(emb);
+    return next;
+}
+static int x2_drain(voxtral4b_stream* s) {
+    if (!s->decode_started) {
+        if (!voxtral4b_kv_init(s->ctx,1024)) return -1;
+        s->kv_initialised=true;
+        voxtral4b_kv_reset(s->ctx);
+        if (x2_token(s,1)<0) return -1;
+        s->decode_started=true;
+        s->prefill_done=true;
+    }
+    const int d=s->ctx->model.hparams.proj_out_dim;
+    while (size_t(s->decode_adapter_pos+1)*d <= s->audio_embeds.size()) {
+        int next=x2_forward(s,s->audio_embeds.data()+size_t(s->decode_adapter_pos)*d);
+        if (next<0) return -1;
+        ++s->decode_adapter_pos;
+        if (next!=33) continue;
+        next=x2_token(s,33);
+        for(int count=0; count<64 && next!=2; ++count) {
+            if(next<0) return -1;
+            if(next>=s->ctx->vocab.n_specials) {
+                int len=0;
+                const uint8_t* bytes=voxtral4b_token_text(s->ctx,next,&len);
+                if(bytes && len>0) {
+                    s->out_text.append(reinterpret_cast<const char*>(bytes),len);
+                    s->out_text_unread.append(reinterpret_cast<const char*>(bytes),len);
+                }
+            }
+            next=x2_token(s,next);
+        }
+        if(next<0) return -1;
+    }
+    return 0;
+}
+static int vox_stream_maybe_prefill(voxtral4b_stream* s) {
+    if (!s->ctx->model.x2_language.empty()) return x2_drain(s);""")
+edit("static int vox_stream_drain_decode(voxtral4b_stream* s) {","static int vox_stream_drain_decode(voxtral4b_stream* s) {\n    if (!s->ctx->model.x2_language.empty()) return x2_drain(s);")
+edit("    s->shutdown_requested = false;","    if (!ctx->model.x2_language.empty()) { s->decoder_thread_enabled=false; s->live_decode_enabled=true; }\n    s->shutdown_requested = false;")
+edit('    const bool use_incremental = (getenv("CRISPASR_VOXTRAL4B_STREAM_BATCH_ENCODER") == nullptr);','    const bool use_incremental = !s->ctx->model.x2_language.empty() || (getenv("CRISPASR_VOXTRAL4B_STREAM_BATCH_ENCODER") == nullptr);')
+edit("    const int right_pad_total = right_align + kRightPadTokens * kSamplesPerToken;","    const int right_pad_total = right_align + (s->ctx->model.x2_language.empty() ? kRightPadTokens : 4) * kSamplesPerToken;")
+edit("    if (N_audio < kStreamingPromptLen) {\n        // Not enough audio","    if (!s->ctx->model.x2_language.empty()) {\n        if (x2_drain(s)<0) return -9;\n        s->out_t1_s=double(s->total_samples_fed)/16000.0;\n        s->has_output=!s->out_text.empty();\n        return 0;\n    }\n    if (N_audio < kStreamingPromptLen) {\n        // Not enough audio")
+p.write_text(s)
+print("Applied experimental X2 native interleaved path; reference parity still required.")
