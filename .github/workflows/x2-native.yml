@@ -13,5 +13,4 @@ jobs:
       - run: python scripts/patch_x2_native.py
       - run: cmake -S crisp -B build-x2 -DCRISPASR_BUILD_TESTS=ON -DCRISPASR_BUILD_EXAMPLES=ON -DCRISPASR_BUILD_SERVER=OFF -DCRISPASR_FFMPEG=OFF -DCMAKE_BUILD_TYPE=Release
       - run: cmake --build build-x2 --target test-voxtral4b-params -j 2
-      - run: ctest --test-dir build-x2 -R '^test-voxtral4b-params --output-on-failure
- --no-tests=error --output-on-failure
+      - run: ctest --test-dir build-x2 -R test-voxtral4b-params --no-tests=error --output-on-failure
