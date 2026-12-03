@@ -1,0 +1,36 @@
+name: X2 Android native prototype
+on:
+  push:
+    branches: [x2-a16-native-prototype]
+    paths: ['x2-a16/**', '.github/workflows/x2-native-prototype.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Protocol test
+        run: |
+          g++ -std=c++17 -O2 x2-a16/test_protocol.cpp -o /tmp/test-x2
+          /tmp/test-x2
+      - name: Prepare pinned streaming engine
+        run: |
+          git clone https://github.com/ggml-org/llama.cpp.git /tmp/llama
+          git -C /tmp/llama checkout d4adfb478e8f217a971686ed37a8cedd7c9cc7dd
+          python3 x2-a16/patch_raw_audio.py /tmp/llama
+          cp x2-a16/{native.cpp,protocol.h} /tmp/llama/tools/mtmd/
+          printf '\nadd_executable(x2-native native.cpp)\ntarget_include_directories(x2-native PRIVATE ${PROJECT_SOURCE_DIR}/src)\ntarget_link_libraries(x2-native PRIVATE mtmd llama)\n' >> /tmp/llama/tools/mtmd/CMakeLists.txt
+      - name: Build Android ARM64 native executable
+        run: |
+          ndk="$ANDROID_NDK_HOME"
+          test -f "$ndk/build/cmake/android.toolchain.cmake"
+          cmake -S /tmp/llama -B /tmp/x2-build -G Ninja -DCMAKE_TOOLCHAIN_FILE="$ndk/build/cmake/android.toolchain.cmake" -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-29 -DANDROID_STL=c++_static -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DGGML_NATIVE=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TOOLS=ON -DLLAMA_BUILD_SERVER=OFF -DMTMD_VIDEO=OFF
+          cmake --build /tmp/x2-build --target x2-native -j 2
+          file /tmp/x2-build/bin/x2-native
+      - uses: actions/upload-artifact@v4
+        with:
+          name: x2-arm64-native-experimental
+          path: /tmp/x2-build/bin/x2-native
