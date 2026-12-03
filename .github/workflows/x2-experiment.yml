@@ -1,0 +1,32 @@
+name: X2 experimental native ARM64
+on:
+  workflow_dispatch:
+  push:
+    branches: [x2streaming-a16-experimental]
+    paths: ['x2-experiment/**', '.github/workflows/x2-experiment.yml']
+permissions:
+  contents: read
+jobs:
+  compile:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build adaptive X2 native engine and probe
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build
+          git clone --depth 1 --branch v0.8.55 --recurse-submodules --shallow-submodules https://github.com/CrispStrobe/CrispASR.git /tmp/crisp
+          python3 x2-experiment/patch_x2.py /tmp/crisp
+          cp x2-experiment/probe.cpp /tmp/crisp/x2_probe.cpp
+          printf '\nadd_executable(x2_probe x2_probe.cpp)\ntarget_include_directories(x2_probe PRIVATE src)\ntarget_link_libraries(x2_probe PRIVATE voxtral4b)\n' >> /tmp/crisp/CMakeLists.txt
+          cmake -S /tmp/crisp -B /tmp/crisp/build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DCRISPASR_BUILD_TESTS=OFF -DCRISPASR_BUILD_EXAMPLES=OFF -DCRISPASR_BUILD_SERVER=OFF -DGGML_VULKAN=OFF
+          cmake --build /tmp/crisp/build --target x2_probe -j 2
+      - name: Check official model configuration and tensor mapping without downloading weights
+        run: |
+          python3 -m pip install --break-system-packages gguf numpy safetensors
+          python3 x2-experiment/check_model.py /tmp/crisp
+      - uses: actions/upload-artifact@v4
+        with:
+          name: x2-arm64-compile-only
+          path: /tmp/crisp/build/**/x2_probe
