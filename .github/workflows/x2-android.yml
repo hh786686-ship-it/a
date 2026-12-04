@@ -1,4 +1,4 @@
-name: X2 Android experimental APK
+name: X2 standalone bundled model APK
 on:
   push:
     branches: [x2streaming-a16-experiment]
@@ -8,7 +8,7 @@ permissions:
 jobs:
   apk:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
       - run: git clone --recursive https://github.com/CrispStrobe/CrispASR.git crisp && git -C crisp checkout b0f7adde4fd06ba2ebdfe2c180a64810adba4384 && git -C crisp submodule update --init --recursive
@@ -25,6 +25,17 @@ jobs:
           printf '\nadd_library(x2bridge SHARED x2bridge.cpp)\ntarget_include_directories(x2bridge PRIVATE src)\ntarget_link_libraries(x2bridge PRIVATE voxtral4b)\n' >> crisp/CMakeLists.txt
           cmake -S crisp -B build-android -G Ninja -DCMAKE_TOOLCHAIN_FILE="$ANDROID_HOME/ndk/27.2.12479018/build/cmake/android.toolchain.cmake" -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-29 -DANDROID_STL=c++_static -DBUILD_SHARED_LIBS=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DCMAKE_BUILD_TYPE=Release -DCRISPASR_BUILD_TESTS=OFF -DCRISPASR_BUILD_EXAMPLES=OFF -DCRISPASR_BUILD_SERVER=OFF -DCRISPASR_FFMPEG=OFF -DGGML_OPENMP=OFF -DGGML_NATIVE=OFF -DGGML_VULKAN=OFF -DGGML_CPU_ARM_ARCH=armv8.2-a+dotprod
           cmake --build build-android --target x2bridge -j 2
+      - name: Download and verify previously converted Q3 model
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p package/assets model-parts
+          gh release download x2-a16-model-3832e762 --dir model-parts
+          cat model-parts/x2-q3.gguf.part00 model-parts/x2-q3.gguf.part01 > package/assets/x2-q3.gguf
+          cp model-parts/x2-q3.sha256 package/assets/
+          (cd package/assets && sha256sum -c x2-q3.sha256)
+          test "$(stat -c%s package/assets/x2-q3.gguf)" = 1937315648
+          rm -rf model-parts
       - name: Package standalone APK
         run: |
           set -e
@@ -33,16 +44,19 @@ jobs:
           mkdir -p classes dex package/lib/arm64-v8a
           javac -source 8 -target 8 -cp "$jar" -d classes x2-android/MainActivity.java
           "$bt/d8" --lib "$jar" --min-api 29 --output dex $(find classes -name '*.class')
-          "$bt/aapt2" link -I "$jar" --manifest x2-android/AndroidManifest.xml --min-sdk-version 29 --target-sdk-version 35 --version-code 1 --version-name 0.1-experimental -o unsigned.apk
+          "$bt/aapt2" link -I "$jar" --manifest x2-android/AndroidManifest.xml --min-sdk-version 29 --target-sdk-version 35 --version-code 1 --version-name 0.1-offline -o unsigned.apk
           cp dex/classes.dex package/
           cp "$(find build-android -name libx2bridge.so -print -quit)" package/lib/arm64-v8a/
           readelf -h package/lib/arm64-v8a/libx2bridge.so | grep AArch64
-          (cd package && zip -0 ../unsigned.apk classes.dex lib/arm64-v8a/libx2bridge.so)
+          (cd package && zip -0 ../unsigned.apk classes.dex lib/arm64-v8a/libx2bridge.so assets/x2-q3.gguf assets/x2-q3.sha256)
           "$bt/zipalign" -P 16 -f 4 unsigned.apk aligned.apk
           keytool -genkeypair -keystore experimental.jks -storepass android -keypass android -alias experimental -dname CN=X2Experimental -keyalg RSA -validity 3650
-          "$bt/apksigner" sign --ks experimental.jks --ks-pass pass:android --key-pass pass:android --out x2-experimental.apk aligned.apk
-          "$bt/apksigner" verify --verbose x2-experimental.apk
+          "$bt/apksigner" sign --ks experimental.jks --ks-pass pass:android --key-pass pass:android --out x2-offline.apk aligned.apk
+          "$bt/apksigner" verify --verbose x2-offline.apk
+          "$bt/zipalign" -c -P 16 4 x2-offline.apk
+          python -c 'import zipfile; z=zipfile.ZipFile("x2-offline.apk"); assert z.getinfo("assets/x2-q3.gguf").file_size==1937315648; assert z.getinfo("assets/x2-q3.gguf").compress_type==0'
+          test "$(stat -c%s x2-offline.apk)" -lt 2147483648
       - name: Publish experimental APK
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create x2-a16-apk-${GITHUB_SHA:0:8} x2-experimental.apk --target "$GITHUB_SHA" --prerelease --title "X2 A16 experimental APK" --notes "Separate CPU-only application; model imported manually. No device recognition or latency validation. Experimental signing key, not R2T2."
+        run: gh release create x2-a16-offline-${GITHUB_SHA:0:8} x2-offline.apk --target "$GITHUB_SHA" --prerelease --title "X2 A16 standalone offline APK" --notes "Standalone app with bundled Q3 model and automatic extraction; no dependency on prior apps. CPU-only experimental; device recognition and latency unverified."

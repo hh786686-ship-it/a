@@ -4,7 +4,7 @@
 #include <stdexcept>
 static void fail(JNIEnv* e,const char* msg){e->ThrowNew(e->FindClass("java/io/IOException"),msg);}
 static jbyteArray output(JNIEnv* e,voxtral4b_stream* s){char buf[32768];int n=voxtral4b_stream_get_text(s,buf,sizeof(buf),nullptr,nullptr,nullptr);if(n<0){fail(e,"Text read failed");return nullptr;}jbyteArray a=e->NewByteArray(n);if(n)e->SetByteArrayRegion(a,0,n,reinterpret_cast<jbyte*>(buf));return a;}
-#define JNI_FN(name) Java_org_livechinese_x2_MainActivity_##name
+#define JNI_FN(name) Java_org_livechinese_x2offline_MainActivity_##name
 extern "C" JNIEXPORT jlong JNICALL JNI_FN(open)(JNIEnv* e,jobject,jstring path){const char* p=e->GetStringUTFChars(path,nullptr);auto params=voxtral4b_context_default_params();params.use_gpu=false;params.n_threads=4;auto* c=voxtral4b_init_from_file(p,params);e->ReleaseStringUTFChars(path,p);return reinterpret_cast<jlong>(c);}
 extern "C" JNIEXPORT jlong JNICALL JNI_FN(start)(JNIEnv*,jobject,jlong c){return reinterpret_cast<jlong>(voxtral4b_stream_open(reinterpret_cast<voxtral4b_context*>(c),240,8000));}
 extern "C" JNIEXPORT jbyteArray JNICALL JNI_FN(feed)(JNIEnv* e,jobject,jlong p,jshortArray pcm,jint n){auto* s=reinterpret_cast<voxtral4b_stream*>(p);std::vector<jshort> raw(n);e->GetShortArrayRegion(pcm,0,n,raw.data());std::vector<float> f(n);for(int i=0;i<n;i++)f[i]=raw[i]/32768.f;if(voxtral4b_stream_feed(s,f.data(),n)<0){fail(e,"Native feed failed");return nullptr;}return output(e,s);}
