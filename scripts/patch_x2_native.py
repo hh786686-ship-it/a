@@ -41,6 +41,7 @@ static int x2_token(voxtral4b_stream* s, int32_t id) {
 }
 static int x2_drain(voxtral4b_stream* s) {
     if (!s->decode_started) {
+        if (s->audio_embeds.empty()) return 0;
         if (!voxtral4b_kv_init(s->ctx,1024)) return -1;
         s->kv_initialised=true;
         voxtral4b_kv_reset(s->ctx);
@@ -53,6 +54,8 @@ static int x2_drain(voxtral4b_stream* s) {
         int next=x2_forward(s,s->audio_embeds.data()+size_t(s->decode_adapter_pos)*d);
         if (next<0) return -1;
         ++s->decode_adapter_pos;
+        s->decode_last_argmax_id=next;
+        ++s->decode_counter;
         if (next!=33) continue;
         next=x2_token(s,33);
         for(int count=0; count<64 && next!=2; ++count) {
@@ -78,5 +81,6 @@ edit("    s->shutdown_requested = false;","    if (!ctx->model.x2_language.empty
 edit('    const bool use_incremental = (getenv("CRISPASR_VOXTRAL4B_STREAM_BATCH_ENCODER") == nullptr);','    const bool use_incremental = !s->ctx->model.x2_language.empty() || (getenv("CRISPASR_VOXTRAL4B_STREAM_BATCH_ENCODER") == nullptr);')
 edit("    const int right_pad_total = right_align + kRightPadTokens * kSamplesPerToken;","    const int right_pad_total = right_align + (s->ctx->model.x2_language.empty() ? kRightPadTokens : 4) * kSamplesPerToken;")
 edit("    if (N_audio < kStreamingPromptLen) {\n        // Not enough audio","    if (!s->ctx->model.x2_language.empty()) {\n        if (x2_drain(s)<0) return -9;\n        s->out_t1_s=double(s->total_samples_fed)/16000.0;\n        s->has_output=!s->out_text.empty();\n        return 0;\n    }\n    if (N_audio < kStreamingPromptLen) {\n        // Not enough audio")
+edit("            if (rc <= 0)\n                break;\n        }\n        if (vox_stream_advance_projector(s) < 0)", "            if (rc < 0) return -6;\n            if (rc == 0) break;\n        }\n        if (vox_stream_advance_projector(s) < 0)")
 p.write_text(s)
 print("Applied experimental X2 native interleaved path; reference parity still required.")

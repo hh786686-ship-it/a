@@ -44,7 +44,7 @@ jobs:
           mkdir -p classes dex package/lib/arm64-v8a
           javac -source 8 -target 8 -cp "$jar" -d classes x2-android/MainActivity.java
           "$bt/d8" --lib "$jar" --min-api 29 --output dex $(find classes -name '*.class')
-          "$bt/aapt2" link -I "$jar" --manifest x2-android/AndroidManifest.xml --min-sdk-version 29 --target-sdk-version 35 --version-code 3 --version-name 0.3-offline -o unsigned.apk
+          "$bt/aapt2" link -I "$jar" --manifest x2-android/AndroidManifest.xml --min-sdk-version 29 --target-sdk-version 35 --version-code 4 --version-name 0.4-offline -o unsigned.apk
           cp dex/classes.dex package/
           cp "$(find build-android -name libx2bridge.so -print -quit)" package/lib/arm64-v8a/
           readelf -h package/lib/arm64-v8a/libx2bridge.so | grep AArch64
@@ -103,4 +103,4 @@ jobs:
       - name: Publish experimental APK
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create x2-a16-offline-${GITHUB_SHA:0:8} x2-offline.apk --target "$GITHUB_SHA" --prerelease --title "X2 A16 standalone offline APK" --notes "Standalone app with bundled Q3 model and manual load after startup; no dependency on prior apps. CPU-only experimental; device recognition and latency unverified."
+        run: gh release create x2-a16-offline-${GITHUB_SHA:0:8} x2-offline.apk --target "$GITHUB_SHA" --prerelease --title "X2 A16 standalone offline APK" --notes "Standalone app with bundled Q3 model and manual load after startup, microphone permission continuation, independent audio capture, and decoder progress diagnostics; no dependency on prior apps. CPU-only experimental; device recognition and latency unverified."
