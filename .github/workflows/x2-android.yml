@@ -44,11 +44,27 @@ jobs:
           mkdir -p classes dex package/lib/arm64-v8a
           javac -source 8 -target 8 -cp "$jar" -d classes x2-android/MainActivity.java
           "$bt/d8" --lib "$jar" --min-api 29 --output dex $(find classes -name '*.class')
-          "$bt/aapt2" link -I "$jar" --manifest x2-android/AndroidManifest.xml --min-sdk-version 29 --target-sdk-version 35 --version-code 1 --version-name 0.1-offline -o unsigned.apk
+          "$bt/aapt2" link -I "$jar" --manifest x2-android/AndroidManifest.xml --min-sdk-version 29 --target-sdk-version 35 --version-code 2 --version-name 0.2-offline -o unsigned.apk
           cp dex/classes.dex package/
           cp "$(find build-android -name libx2bridge.so -print -quit)" package/lib/arm64-v8a/
           readelf -h package/lib/arm64-v8a/libx2bridge.so | grep AArch64
-          (cd package && zip -0 ../unsigned.apk classes.dex lib/arm64-v8a/libx2bridge.so assets/x2-q3.gguf assets/x2-q3.sha256)
+          python - <<'PY'
+          import os,re,json,subprocess,pathlib,shutil
+          p=pathlib.Path("package/lib/arm64-v8a")
+          ndk=pathlib.Path(os.environ["ANDROID_HOME"])/"ndk/27.2.12479018"
+          system={k for k,v in json.loads((ndk/"meta/system_libs.json").read_text()).items() if int(v)<=29}
+          for lib in list(p.glob("*.so")):
+              deps=set(re.findall(r"Shared library: \\[(.*?)\\]",subprocess.check_output(["readelf","-d",str(lib)],text=True)))
+              for name in deps-system-{x.name for x in p.glob("*.so")}:
+                  candidates=list(ndk.rglob(name))
+                  candidates=[x for x in candidates if "aarch64" in str(x)]
+                  assert candidates,("missing dependency",name)
+                  shutil.copyfile(candidates[0],p/name)
+          for lib in p.glob("*.so"):
+              deps=set(re.findall(r"Shared library: \\[(.*?)\\]",subprocess.check_output(["readelf","-d",str(lib)],text=True)))
+              assert not deps-system-{x.name for x in p.glob("*.so")},(lib,deps)
+          PY
+          (cd package && zip -0 ../unsigned.apk classes.dex lib/arm64-v8a/*.so assets/x2-q3.gguf assets/x2-q3.sha256)
           "$bt/zipalign" -P 16 -f 4 unsigned.apk aligned.apk
           keytool -genkeypair -keystore experimental.jks -storepass android -keypass android -alias experimental -dname CN=X2Experimental -keyalg RSA -validity 3650
           "$bt/apksigner" sign --ks experimental.jks --ks-pass pass:android --key-pass pass:android --out x2-offline.apk aligned.apk
@@ -59,4 +75,4 @@ jobs:
       - name: Publish experimental APK
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create x2-a16-offline-${GITHUB_SHA:0:8} x2-offline.apk --target "$GITHUB_SHA" --prerelease --title "X2 A16 standalone offline APK" --notes "Standalone app with bundled Q3 model and automatic extraction; no dependency on prior apps. CPU-only experimental; device recognition and latency unverified."
+        run: gh release create x2-a16-offline-${GITHUB_SHA:0:8} x2-offline.apk --target "$GITHUB_SHA" --prerelease --title "X2 A16 standalone offline APK" --notes "Standalone app with bundled Q3 model and manual load after startup; no dependency on prior apps. CPU-only experimental; device recognition and latency unverified."
