@@ -3,13 +3,15 @@ on:
   push:
     branches: [x2streaming-a16-experiment]
   workflow_dispatch:
+permissions:
+  contents: write
 jobs:
   convert:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
-      - run: git clone --filter=blob:none --no-checkout https://github.com/CrispStrobe/CrispASR.git crisp && git -C crisp checkout b0f7adde4fd06ba2ebdfe2c180a64810adba4384
+      - run: git clone --recursive --filter=blob:none --no-checkout https://github.com/CrispStrobe/CrispASR.git crisp && git -C crisp checkout b0f7adde4fd06ba2ebdfe2c180a64810adba4384 && git -C crisp submodule update --init --recursive
       - name: Free disk for full precision checkpoint
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
@@ -18,3 +20,16 @@ jobs:
       - run: pip install gguf safetensors huggingface_hub numpy
       - run: python scripts/convert_x2_checkpoint.py
       - run: sha256sum x2-f16.gguf
+      - run: cmake -S crisp -B build-quant -DCRISPASR_BUILD_TESTS=OFF -DCRISPASR_BUILD_EXAMPLES=ON -DCRISPASR_BUILD_SERVER=OFF -DCRISPASR_FFMPEG=OFF -DCMAKE_BUILD_TYPE=Release
+      - run: cmake --build build-quant --target crispasr-quantize -j 2
+      - name: Quantize model while preserving language tag
+        run: |
+          build-quant/bin/crispasr-quantize x2-f16.gguf x2-q3.gguf q3_k --tensor-type 'x2.language_tag.weight=f32'
+          python scripts/check_x2_quant.py
+          sha256sum x2-q3.gguf > x2-q3.sha256
+          split -b 1500M -d -a 2 x2-q3.gguf x2-q3.gguf.part
+      - name: Publish experimental model parts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create x2-a16-model-${GITHUB_SHA:0:8} x2-q3.gguf.part* x2-q3.sha256 --target "$GITHUB_SHA" --prerelease --title "X2 Q3 experimental model" --notes "Converted checkpoint; recognition accuracy not validated."
