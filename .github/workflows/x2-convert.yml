@@ -2,6 +2,7 @@ name: X2 full checkpoint conversion
 on:
   push:
     branches: [x2streaming-a16-experiment]
+    paths: ['scripts/convert_x2_checkpoint.py', 'scripts/check_x2_quant.py', '.github/workflows/x2-convert.yml']
   workflow_dispatch:
 permissions:
   contents: write
