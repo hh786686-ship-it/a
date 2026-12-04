@@ -27,11 +27,16 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import java.io.OutputStream;
+import java.io.InputStream;
+import java.io.ByteArrayOutputStream;
+import org.json.JSONObject;
 import java.nio.charset.StandardCharsets;
 
 public final class MainActivity extends Activity implements CaptionService.Listener {
     private static final int MIC_PERMISSION = 42;
     private static final int SAVE_DOCUMENT = 43;
+    private static final int EXPORT_SETTINGS = 44;
+    private static final int IMPORT_SETTINGS = 45;
     private CaptionService captions;
     private boolean bound;
     private boolean selfTestRequested;
@@ -207,6 +212,33 @@ public final class MainActivity extends Activity implements CaptionService.Liste
                 });
         refreshSettingsLabels();
 
+        page.addView(text("Offline portability", 16, Color.WHITE, true), withTop(16));
+        page.addView(text("The complete Zipformer model is already inside this APK. " +
+                "Keep a copy of the APK to install offline on another compatible ARM64 Android phone. " +
+                "Export the small settings file separately and import it after installing. " +
+                "Android permissions must be granted again on the new phone.",
+                12, Color.rgb(196, 205, 221), false), withTop(6));
+        LinearLayout portableActions = new LinearLayout(this);
+        portableActions.setOrientation(LinearLayout.HORIZONTAL);
+        page.addView(portableActions, withTop(6));
+        Button exportSettings = button("Export settings");
+        Button importSettings = button("Import settings");
+        portableActions.addView(exportSettings, new LinearLayout.LayoutParams(0, dp(54), 1f));
+        portableActions.addView(importSettings, new LinearLayout.LayoutParams(0, dp(54), 1f));
+        exportSettings.setOnClickListener(v -> {
+            Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+            i.addCategory(Intent.CATEGORY_OPENABLE);
+            i.setType("application/json");
+            i.putExtra(Intent.EXTRA_TITLE, "live-chinese-zipformer-settings.json");
+            startActivityForResult(i, EXPORT_SETTINGS);
+        });
+        importSettings.setOnClickListener(v -> {
+            Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            i.addCategory(Intent.CATEGORY_OPENABLE);
+            i.setType("*/*");
+            startActivityForResult(i, IMPORT_SETTINGS);
+        });
+
         page.addView(text("Full transcript", 16, Color.WHITE, true), withTop(15));
         ScrollView transcriptScroll = new ScrollView(this);
         transcriptScroll.setBackgroundColor(Color.rgb(25, 39, 58));
@@ -345,9 +377,80 @@ public final class MainActivity extends Activity implements CaptionService.Liste
         if (req == MIC_PERMISSION && result.length > 0 &&
                 result[0] == PackageManager.PERMISSION_GRANTED) beginListening();
     }
+    private JSONObject settingsBackup() throws Exception {
+        SharedPreferences p = getSharedPreferences(CaptionService.PREFS, MODE_PRIVATE);
+        JSONObject j = new JSONObject();
+        j.put("format", "live-chinese-zipformer-settings");
+        j.put("version", 1);
+        j.put("max_width_percent", p.getInt(CaptionService.KEY_WIDTH, 78));
+        j.put("max_visible_lines", p.getInt(CaptionService.KEY_LINES, 5));
+        j.put("font_sp", p.getFloat(CaptionService.KEY_FONT, 24f));
+        // Do not auto-enable sensitive Accessibility call mode on a new device.
+        return j;
+    }
+
+    private void loadSettingsBackup(Uri uri) throws Exception {
+        byte[] bytes;
+        try (InputStream in = getContentResolver().openInputStream(uri);
+             ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            if (in == null) throw new Exception("File not readable");
+            byte[] buffer = new byte[4096];
+            int n;
+            while ((n = in.read(buffer)) != -1) {
+                if (out.size() + n > 65536) throw new Exception("Settings file too large");
+                out.write(buffer, 0, n);
+            }
+            bytes = out.toByteArray();
+        }
+        JSONObject j = new JSONObject(new String(bytes, StandardCharsets.UTF_8));
+        if (!"live-chinese-zipformer-settings".equals(j.optString("format"))
+                || j.optInt("version", -1) != 1) {
+            throw new Exception("Not a supported Live Chinese settings backup");
+        }
+        int width = j.getInt("max_width_percent");
+        int lines = j.getInt("max_visible_lines");
+        double font = j.getDouble("font_sp");
+        if (width < 45 || width > 96 || lines < 1 || lines > 5
+                || !Double.isFinite(font) || font < 12 || font > 40) {
+            throw new Exception("Invalid subtitle settings");
+        }
+        getSharedPreferences(CaptionService.PREFS, MODE_PRIVATE).edit()
+                .putInt(CaptionService.KEY_WIDTH, width)
+                .putInt(CaptionService.KEY_LINES, lines)
+                .putFloat(CaptionService.KEY_FONT, (float) font)
+                .apply();
+        updatingSliders = true;
+        widthBar.setProgress(width);
+        linesBar.setProgress(lines);
+        fontBar.setProgress((int) Math.round(font));
+        updatingSliders = false;
+        refreshSettingsLabels();
+        if (captions != null) captions.updateSettings();
+    }
+
     @Override protected void onActivityResult(int req, int result, Intent data) {
         super.onActivityResult(req, result, data);
-        if (req != SAVE_DOCUMENT || result != RESULT_OK || data == null) return;
+        if (result != RESULT_OK || data == null || data.getData() == null) return;
+        if (req == EXPORT_SETTINGS) {
+            try (OutputStream out = getContentResolver().openOutputStream(data.getData())) {
+                if (out == null) throw new Exception("Destination unavailable");
+                out.write(settingsBackup().toString(2).getBytes(StandardCharsets.UTF_8));
+                Toast.makeText(this, "Settings backup saved", Toast.LENGTH_LONG).show();
+            } catch (Exception e) {
+                Toast.makeText(this, "Export failed: " + e.getMessage(), Toast.LENGTH_LONG).show();
+            }
+            return;
+        }
+        if (req == IMPORT_SETTINGS) {
+            try {
+                loadSettingsBackup(data.getData());
+                Toast.makeText(this, "Settings restored", Toast.LENGTH_LONG).show();
+            } catch (Exception e) {
+                Toast.makeText(this, "Import failed: " + e.getMessage(), Toast.LENGTH_LONG).show();
+            }
+            return;
+        }
+        if (req != SAVE_DOCUMENT) return;
         try (OutputStream stream = getContentResolver().openOutputStream(data.getData())) {
             if (stream != null) {
                 String t = captions != null ? captions.getTranscript() : "";

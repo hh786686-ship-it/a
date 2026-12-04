@@ -106,3 +106,39 @@ jobs:
           path: ${{ runner.temp }}/LiveChineseOffline-A16.apk
           if-no-files-found: error
           retention-days: 30
+
+      - name: Package portable offline APK and transfer instructions
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p portable/LiveChineseOffline-Zipformer-Portable
+          cp "$RUNNER_TEMP/LiveChineseOffline-A16.apk" portable/LiveChineseOffline-Zipformer-Portable/LiveChineseOffline-Zipformer-Portable.apk
+          cat > portable/LiveChineseOffline-Zipformer-Portable/READ-ME-FIRST.txt <<'EOF'
+          LIVE CHINESE OFFLINE ZIPFORMER - TRANSFER BACKUP
+
+          The APK contains the Mandarin Zipformer ONNX model, token file and
+          ARM64 native runtime. After installation it runs speech recognition
+          offline. Save this ZIP somewhere safe.
+
+          On the old phone, open the portable version of Live Chinese Offline
+          and tap Export settings. Save the generated JSON settings file to
+          a USB drive or computer alongside this ZIP.
+
+          On a new compatible Android 9+ ARM64 phone, extract the ZIP and
+          install the APK. Grant microphone and overlay permissions.
+          Tap Import settings in Live Chinese Offline and select that JSON.
+          Call Mode Accessibility permission must be enabled again manually.
+
+          This ZIP does not contain existing phone-private settings; use the
+          export feature first. APK signing differs from previous builds, so
+          uninstalling an older APK may be required; back up first.
+          No future Android compatibility or live call performance guarantee.
+          EOF
+          (cd portable && zip -q -r LiveChineseOffline-Zipformer-Portable.zip LiveChineseOffline-Zipformer-Portable)
+          unzip -t portable/LiveChineseOffline-Zipformer-Portable.zip | tail -2
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LiveChineseOffline-Zipformer-Portable
+          path: portable/LiveChineseOffline-Zipformer-Portable.zip
+          if-no-files-found: error
+          retention-days: 90
