@@ -13,9 +13,8 @@ edit('    l.output_norm_w = require("output_norm.weight");','''    l.output_norm
         model.x2_language.resize(model.hparams.llm_d_model);
         ggml_backend_tensor_get(tag, model.x2_language.data(), 0, model.x2_language.size()*sizeof(float));
     }''')
-edit("    ctx->ada_scales = voxtral4b_compute_ada_scales(ctx, ctx->delay_tokens);","""    ctx->ada_scales = voxtral4b_compute_ada_scales(ctx, ctx->delay_tokens);
-    if (!ctx->model.x2_language.empty())
-        std::fill(ctx->ada_scales.begin(), ctx->ada_scales.end(), 1.0f);""")
+edit("    ctx->ada_scales = voxtral4b_compute_ada_scales(ctx, ctx->delay_tokens);","""    if (ctx->model.x2_language.empty()) ctx->ada_scales = voxtral4b_compute_ada_scales(ctx, ctx->delay_tokens);
+    else ctx->ada_scales.assign(size_t(ctx->model.hparams.llm_n_layers)*ctx->model.hparams.llm_d_model,1.0f);""")
 edit("    bool kv_initialised;","    bool kv_initialised;\n    bool x2_flushed = false;")
 edit("static int vox_stream_maybe_prefill(voxtral4b_stream* s) {","""// X2 adaptive interleaving: audio frames and text tokens occupy separate KV positions.
 static int x2_forward(voxtral4b_stream* s, const float* embedding) {
@@ -51,13 +50,32 @@ static int x2_drain(voxtral4b_stream* s) {
     }
     const int d=s->ctx->model.hparams.proj_out_dim;
     while (size_t(s->decode_adapter_pos+1)*d <= s->audio_embeds.size()) {
-        int next=x2_forward(s,s->audio_embeds.data()+size_t(s->decode_adapter_pos)*d);
-        if (next<0) return -1;
-        ++s->decode_adapter_pos;
-        s->decode_last_argmax_id=next;
-        ++s->decode_counter;
-        if (next!=33) continue;
-        next=x2_token(s,33);
+        const int count=std::min(16,int(s->audio_embeds.size()/d)-s->decode_adapter_pos);
+        if (s->decode_n_past+count>1024) return -1;
+        const auto& tag=s->ctx->model.x2_language;
+        const float* audio=s->audio_embeds.data()+size_t(s->decode_adapter_pos)*d;
+        std::vector<float> inputs(audio,audio+size_t(count)*d);
+        for(int t=0;t<count;++t) for(int k=0;k<d;++k) inputs[size_t(t)*d+k]+=tag[k];
+        int rows=0,vocab=0;
+        float* logits=voxtral4b_run_llm_kv(s->ctx,inputs.data(),count,s->decode_n_past,&rows,&vocab);
+        if(!logits||rows!=count||vocab<=33){std::free(logits);return -1;}
+        int used=count;
+        bool emit=false;
+        for(int t=0;t<count;++t){
+            const float* row=logits+size_t(t)*vocab;
+            int best=int(std::max_element(row,row+vocab)-row);
+            s->decode_last_argmax_id=best;
+            if(best==33){used=t+1;emit=true;break;}
+        }
+        std::free(logits);
+        // Discard speculative suffix logically. Future graph writes overwrite those
+        // positions and attention sees only the committed n_past range.
+        s->decode_adapter_pos+=used;
+        s->decode_n_past+=used;
+        s->decode_steps_done+=used;
+        s->decode_counter+=used;
+        if(!emit) continue;
+        int next=x2_token(s,33);
         for(int count=0; count<64 && next!=2; ++count) {
             if(next<0) return -1;
             if(next>=s->ctx->vocab.n_specials) {
@@ -87,5 +105,13 @@ edit("        if (voxtral4b_stream_feed(s, zeros.data(), left_pad_samples) != 0)
         const int prefix_rc = voxtral4b_stream_feed(s, zeros.data(), left_pad_samples);
         s->chunk_mel_frames = saved_chunk;
         if (prefix_rc != 0) {""")
+edit("    if (n_tokens > 1) {\n        // Only take the last token's hidden state for logits", "    if (n_tokens > 1 && m.x2_language.empty()) {\n        // Only take the last token's hidden state for logits")
+edit("    float* result = (float*)malloc((size_t)vocab * sizeof(float));\n    ggml_backend_tensor_get(logits_t, result, 0, (size_t)vocab * sizeof(float));\n    if (out_n_tokens)\n        *out_n_tokens = 1;", """    const int rows = ctx->model.x2_language.empty() ? 1 : n_tokens;
+    const size_t bytes = size_t(vocab)*rows*sizeof(float);
+    float* result = (float*)malloc(bytes);
+    if (!result) return nullptr;
+    ggml_backend_tensor_get(logits_t, result, 0, bytes);
+    if (out_n_tokens)
+        *out_n_tokens = rows;""")
 p.write_text(s)
 print("Applied experimental X2 native interleaved path; reference parity still required.")

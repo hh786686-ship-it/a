@@ -37,6 +37,8 @@ jobs:
           test "$(stat -c%s package/assets/x2-q3.gguf)" = 1937315648
           rm -rf model-parts
       - name: Package standalone APK
+        env:
+          SIGNING_SECRET: ${{ secrets.LIVECHINESE_SIGNING_SECRET }}
         run: |
           set -e
           bt="$ANDROID_HOME/build-tools/35.0.0"
@@ -44,7 +46,7 @@ jobs:
           mkdir -p classes dex package/lib/arm64-v8a
           javac -source 8 -target 8 -cp "$jar" -d classes x2-android/MainActivity.java
           "$bt/d8" --lib "$jar" --min-api 29 --output dex $(find classes -name '*.class')
-          "$bt/aapt2" link -I "$jar" --manifest x2-android/AndroidManifest.xml --min-sdk-version 29 --target-sdk-version 35 --version-code 5 --version-name 0.5-offline -o unsigned.apk
+          "$bt/aapt2" link -I "$jar" --manifest x2-android/AndroidManifest.xml --min-sdk-version 29 --target-sdk-version 35 --version-code 6 --version-name 0.6-offline -o unsigned.apk
           cp dex/classes.dex package/
           cp "$(find build-android -name libx2bridge.so -print -quit)" package/lib/arm64-v8a/
           readelf -h package/lib/arm64-v8a/libx2bridge.so | grep AArch64
@@ -78,8 +80,22 @@ jobs:
           PY
           (cd package && zip -0 ../unsigned.apk classes.dex lib/arm64-v8a/*.so assets/x2-q3.gguf assets/x2-q3.sha256)
           "$bt/zipalign" -P 16 -f 4 unsigned.apk aligned.apk
-          keytool -genkeypair -keystore experimental.jks -storepass android -keypass android -alias experimental -dname CN=X2Experimental -keyalg RSA -validity 3650
-          "$bt/apksigner" sign --ks experimental.jks --ks-pass pass:android --key-pass pass:android --out x2-offline.apk aligned.apk
+          test -n "$SIGNING_SECRET"
+          umask 077
+          key="$(mktemp)"
+          trap 'rm -f "$key"' EXIT
+          export SIGNING_PASSWORD="${SIGNING_SECRET%%:*}"
+          printf '%s' "${SIGNING_SECRET#*:}" | base64 -d > "$key"
+          unset SIGNING_SECRET
+          "$bt/apksigner" sign --ks "$key" --ks-type PKCS12 --ks-key-alias livechinese --ks-pass env:SIGNING_PASSWORD --key-pass env:SIGNING_PASSWORD --out x2-offline.apk aligned.apk
+          "$bt/apksigner" verify --print-certs x2-offline.apk | grep -i 'certificate SHA-256 digest: 75d049ba8c0cf82a518fe2cad70a725df5279257f4d73f74bd681523c75931d4'
+          cp unsigned.apk update-unsigned.apk
+          zip -d update-unsigned.apk assets/x2-q3.gguf
+          "$bt/zipalign" -P 16 -f 4 update-unsigned.apk update-aligned.apk
+          "$bt/apksigner" sign --ks "$key" --ks-type PKCS12 --ks-key-alias livechinese --ks-pass env:SIGNING_PASSWORD --key-pass env:SIGNING_PASSWORD --out x2-update.apk update-aligned.apk
+          "$bt/apksigner" verify --verbose x2-update.apk
+          "$bt/zipalign" -c -P 16 4 x2-update.apk
+          test "$(stat -c%s x2-update.apk)" -lt 50000000
           "$bt/apksigner" verify --verbose x2-offline.apk
           "$bt/zipalign" -c -P 16 4 x2-offline.apk
           python -c 'import zipfile; z=zipfile.ZipFile("x2-offline.apk"); assert z.getinfo("assets/x2-q3.gguf").file_size==1937315648; assert z.getinfo("assets/x2-q3.gguf").compress_type==0'
@@ -103,4 +119,4 @@ jobs:
       - name: Publish experimental APK
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create x2-a16-offline-${GITHUB_SHA:0:8} x2-offline.apk --target "$GITHUB_SHA" --prerelease --title "X2 A16 standalone offline APK" --notes "Standalone app with bundled Q3 model and manual load after startup, microphone permission continuation, independent audio capture, and decoder progress diagnostics; no dependency on prior apps. CPU-only experimental; device recognition and latency unverified."
+        run: gh release create x2-a16-offline-${GITHUB_SHA:0:8} x2-offline.apk x2-update.apk --target "$GITHUB_SHA" --prerelease --title "X2 A16 standalone offline APK" --notes "Standalone app with bundled Q3 model and manual load after startup, microphone permission continuation, independent audio capture, and decoder progress diagnostics; no dependency on prior apps. Permanent signing key for future in-place model-free updates. CPU-only experimental; device recognition and latency unverified."
