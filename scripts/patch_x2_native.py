@@ -82,5 +82,10 @@ edit('    const bool use_incremental = (getenv("CRISPASR_VOXTRAL4B_STREAM_BATCH_
 edit("    const int right_pad_total = right_align + kRightPadTokens * kSamplesPerToken;","    const int right_pad_total = right_align + (s->ctx->model.x2_language.empty() ? kRightPadTokens : 4) * kSamplesPerToken;")
 edit("    if (N_audio < kStreamingPromptLen) {\n        // Not enough audio","    if (!s->ctx->model.x2_language.empty()) {\n        if (x2_drain(s)<0) return -9;\n        s->out_t1_s=double(s->total_samples_fed)/16000.0;\n        s->has_output=!s->out_text.empty();\n        return 0;\n    }\n    if (N_audio < kStreamingPromptLen) {\n        // Not enough audio")
 edit("            if (rc <= 0)\n                break;\n        }\n        if (vox_stream_advance_projector(s) < 0)", "            if (rc < 0) return -6;\n            if (rc == 0) break;\n        }\n        if (vox_stream_advance_projector(s) < 0)")
+edit("        if (voxtral4b_stream_feed(s, zeros.data(), left_pad_samples) != 0) {", """        const int saved_chunk = s->chunk_mel_frames;
+        if (!ctx->model.x2_language.empty()) s->chunk_mel_frames = 248;
+        const int prefix_rc = voxtral4b_stream_feed(s, zeros.data(), left_pad_samples);
+        s->chunk_mel_frames = saved_chunk;
+        if (prefix_rc != 0) {""")
 p.write_text(s)
 print("Applied experimental X2 native interleaved path; reference parity still required.")
