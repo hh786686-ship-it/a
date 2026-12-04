@@ -44,7 +44,7 @@ jobs:
           mkdir -p classes dex package/lib/arm64-v8a
           javac -source 8 -target 8 -cp "$jar" -d classes x2-android/MainActivity.java
           "$bt/d8" --lib "$jar" --min-api 29 --output dex $(find classes -name '*.class')
-          "$bt/aapt2" link -I "$jar" --manifest x2-android/AndroidManifest.xml --min-sdk-version 29 --target-sdk-version 35 --version-code 2 --version-name 0.2-offline -o unsigned.apk
+          "$bt/aapt2" link -I "$jar" --manifest x2-android/AndroidManifest.xml --min-sdk-version 29 --target-sdk-version 35 --version-code 3 --version-name 0.3-offline -o unsigned.apk
           cp dex/classes.dex package/
           cp "$(find build-android -name libx2bridge.so -print -quit)" package/lib/arm64-v8a/
           readelf -h package/lib/arm64-v8a/libx2bridge.so | grep AArch64
@@ -53,16 +53,28 @@ jobs:
           p=pathlib.Path("package/lib/arm64-v8a")
           ndk=pathlib.Path(os.environ["ANDROID_HOME"])/"ndk/27.2.12479018"
           system={k for k,v in json.loads((ndk/"meta/system_libs.json").read_text()).items() if int(v)<=29}
-          for lib in list(p.glob("*.so")):
-              deps=set(re.findall(r"Shared library: \\[(.*?)\\]",subprocess.check_output(["readelf","-d",str(lib)],text=True)))
-              for name in deps-system-{x.name for x in p.glob("*.so")}:
-                  candidates=list(ndk.rglob(name))
-                  candidates=[x for x in candidates if "aarch64" in str(x)]
-                  assert candidates,("missing dependency",name)
-                  shutil.copyfile(candidates[0],p/name)
-          for lib in p.glob("*.so"):
-              deps=set(re.findall(r"Shared library: \\[(.*?)\\]",subprocess.check_output(["readelf","-d",str(lib)],text=True)))
-              assert not deps-system-{x.name for x in p.glob("*.so")},(lib,deps)
+          system-= {"libomp.so","libc++_shared.so"}
+          def needed(lib):
+              info=subprocess.check_output(["readelf","-d",str(lib)],text=True)
+              deps=set(re.findall(r"Shared library: \[([^\]]+)\]",info))
+              assert deps or "(NEEDED)" not in info,info
+              print(lib.name,"NEEDED",sorted(deps),flush=True)
+              return deps
+          def copy_runtime(name):
+              candidates=[x for x in ndk.rglob(name) if x.is_file() and "aarch64" in str(x)]
+              assert candidates,("missing dependency",name)
+              for x in candidates:
+                  if "AArch64" in subprocess.check_output(["readelf","-h",str(x)],text=True):
+                      shutil.copyfile(x,p/name)
+                      return
+              raise RuntimeError(name)
+          copy_runtime("libomp.so")
+          while True:
+              libs=list(p.glob("*.so"))
+              missing=set().union(*(needed(x) for x in libs))-system-{x.name for x in libs}
+              if not missing:break
+              for name in sorted(missing):copy_runtime(name)
+          assert (p/"libomp.so").stat().st_size>0
           PY
           (cd package && zip -0 ../unsigned.apk classes.dex lib/arm64-v8a/*.so assets/x2-q3.gguf assets/x2-q3.sha256)
           "$bt/zipalign" -P 16 -f 4 unsigned.apk aligned.apk
@@ -71,6 +83,22 @@ jobs:
           "$bt/apksigner" verify --verbose x2-offline.apk
           "$bt/zipalign" -c -P 16 4 x2-offline.apk
           python -c 'import zipfile; z=zipfile.ZipFile("x2-offline.apk"); assert z.getinfo("assets/x2-q3.gguf").file_size==1937315648; assert z.getinfo("assets/x2-q3.gguf").compress_type==0'
+          python - <<'PY'
+          import zipfile,tempfile,pathlib,subprocess,re,json,os
+          ndk=pathlib.Path(os.environ["ANDROID_HOME"])/"ndk/27.2.12479018"
+          system={k for k,v in json.loads((ndk/"meta/system_libs.json").read_text()).items() if int(v)<=29}-{"libomp.so","libc++_shared.so"}
+          with zipfile.ZipFile("x2-offline.apk") as z,tempfile.TemporaryDirectory() as tmp:
+              entries=[n for n in z.namelist() if n.startswith("lib/arm64-v8a/") and n.endswith(".so")]
+              names={n.rsplit("/",1)[-1] for n in entries}
+              assert {"libomp.so","libx2bridge.so"}<=names,names
+              for n in entries:
+                  path=z.extract(n,tmp)
+                  info=subprocess.check_output(["readelf","-d",path],text=True)
+                  deps=set(re.findall(r"Shared library: \[([^\]]+)\]",info))
+                  assert deps or "(NEEDED)" not in info
+                  assert not deps-system-names,(n,deps-system-names)
+                  print(n,sorted(deps))
+          PY
           test "$(stat -c%s x2-offline.apk)" -lt 2147483648
       - name: Publish experimental APK
         env:
