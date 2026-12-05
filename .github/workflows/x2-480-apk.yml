@@ -1,0 +1,136 @@
+name: X2 480ms experimental APK
+on:
+  push:
+    branches: [x2-a16-performance-audit]
+    paths: ['.github/workflows/x2-480-apk.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - run: git clone --recursive https://github.com/CrispStrobe/CrispASR.git crisp && git -C crisp checkout b0f7adde4fd06ba2ebdfe2c180a64810adba4384 && git -C crisp submodule update --init --recursive
+      - run: python scripts/patch_x2_native.py
+      - name: Apply tested 480ms setting
+        run: |
+          sed -i 's/STREAM_CHUNK_MS","960"/STREAM_CHUNK_MS","480"/g; s/>(c),240,8000/>(c),480,8000/g' x2-android/bridge.cpp
+          sed -i 's/STREAM_CHUNK_MS","960"/STREAM_CHUNK_MS","480"/g; s/stream_open(c,960,8000)/stream_open(c,480,8000)/g; s/15360/7680/g' scripts/x2_speech_smoke.cpp
+      - name: Build ARM64 JNI
+        run: |
+          sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          manager="$(find "$sdk/cmdline-tools" -type f -name sdkmanager | sort -V | tail -1)"
+          test -x "$manager"
+          export ANDROID_HOME="$sdk" ANDROID_SDK_ROOT="$sdk"
+          echo "ANDROID_HOME=$sdk" >> "$GITHUB_ENV"
+          "$manager" --sdk_root="$sdk" "ndk;27.2.12479018" "platforms;android-35" "build-tools;35.0.0"
+          cp x2-android/bridge.cpp crisp/x2bridge.cpp
+          printf '\nadd_library(x2bridge SHARED x2bridge.cpp)\ntarget_include_directories(x2bridge PRIVATE src)\ntarget_link_libraries(x2bridge PRIVATE voxtral4b)\n' >> crisp/CMakeLists.txt
+          cmake -S crisp -B build-android -G Ninja -DCMAKE_TOOLCHAIN_FILE="$ANDROID_HOME/ndk/27.2.12479018/build/cmake/android.toolchain.cmake" -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-29 -DANDROID_STL=c++_static -DBUILD_SHARED_LIBS=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DCMAKE_BUILD_TYPE=Release -DCRISPASR_BUILD_TESTS=OFF -DCRISPASR_BUILD_EXAMPLES=OFF -DCRISPASR_BUILD_SERVER=OFF -DCRISPASR_FFMPEG=OFF -DGGML_OPENMP=OFF -DGGML_NATIVE=OFF -DGGML_VULKAN=OFF -DGGML_CPU_ARM_ARCH=armv8.2-a+dotprod
+          cmake --build build-android --target x2bridge -j 2
+      - name: Download and verify previously converted Q3 model
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p package/assets model-parts
+          gh release download x2-a16-model-3832e762 --dir model-parts
+          cat model-parts/x2-q3.gguf.part00 model-parts/x2-q3.gguf.part01 > package/assets/x2-q3.gguf
+          cp model-parts/x2-q3.sha256 package/assets/
+          (cd package/assets && sha256sum -c x2-q3.sha256)
+          test "$(stat -c%s package/assets/x2-q3.gguf)" = 1937315648
+          rm -rf model-parts
+      - name: Recorded Mandarin recognition gate before release
+        run: |
+          sudo apt-get update && sudo apt-get install -y ffmpeg
+          (cd samsung-r2t2 && python3 scripts/prepare_calibration_speech.py)
+          cp scripts/x2_speech_smoke.cpp crisp/x2_speech_smoke.cpp
+          printf '\nadd_executable(x2-speech-smoke x2_speech_smoke.cpp)\ntarget_include_directories(x2-speech-smoke PRIVATE src)\ntarget_link_libraries(x2-speech-smoke PRIVATE voxtral4b)\nset_target_properties(x2-speech-smoke PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")\n' >> crisp/CMakeLists.txt
+          cmake -S crisp -B build-speech -DCRISPASR_BUILD_TESTS=OFF -DCRISPASR_BUILD_EXAMPLES=OFF -DCRISPASR_BUILD_SERVER=OFF -DCRISPASR_FFMPEG=OFF -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-speech --target x2-speech-smoke -j 2
+          python3 scripts/x2_speech_gate.py
+      - name: Package standalone APK
+        env:
+          SIGNING_SECRET: ${{ secrets.LIVECHINESE_SIGNING_SECRET }}
+        run: |
+          set -e
+          bt="$ANDROID_HOME/build-tools/35.0.0"
+          jar="$ANDROID_HOME/platforms/android-35/android.jar"
+          mkdir -p classes dex package/lib/arm64-v8a
+          javac -source 8 -target 8 -cp "$jar" -d classes x2-android/MainActivity.java
+          "$bt/d8" --lib "$jar" --min-api 29 --output dex $(find classes -name '*.class')
+          "$bt/aapt2" link -I "$jar" --manifest x2-android/AndroidManifest.xml --min-sdk-version 29 --target-sdk-version 35 --version-code 8 --version-name 0.8-480ms -o unsigned.apk
+          cp dex/classes.dex package/
+          cp "$(find build-android -name libx2bridge.so -print -quit)" package/lib/arm64-v8a/
+          readelf -h package/lib/arm64-v8a/libx2bridge.so | grep AArch64
+          python - <<'PY'
+          import os,re,json,subprocess,pathlib,shutil
+          p=pathlib.Path("package/lib/arm64-v8a")
+          ndk=pathlib.Path(os.environ["ANDROID_HOME"])/"ndk/27.2.12479018"
+          system={k for k,v in json.loads((ndk/"meta/system_libs.json").read_text()).items() if int(v)<=29}
+          system-= {"libomp.so","libc++_shared.so"}
+          def needed(lib):
+              info=subprocess.check_output(["readelf","-d",str(lib)],text=True)
+              deps=set(re.findall(r"Shared library: \[([^\]]+)\]",info))
+              assert deps or "(NEEDED)" not in info,info
+              print(lib.name,"NEEDED",sorted(deps),flush=True)
+              return deps
+          def copy_runtime(name):
+              candidates=[x for x in ndk.rglob(name) if x.is_file() and "aarch64" in str(x)]
+              assert candidates,("missing dependency",name)
+              for x in candidates:
+                  if "AArch64" in subprocess.check_output(["readelf","-h",str(x)],text=True):
+                      shutil.copyfile(x,p/name)
+                      return
+              raise RuntimeError(name)
+          copy_runtime("libomp.so")
+          while True:
+              libs=list(p.glob("*.so"))
+              missing=set().union(*(needed(x) for x in libs))-system-{x.name for x in libs}
+              if not missing:break
+              for name in sorted(missing):copy_runtime(name)
+          assert (p/"libomp.so").stat().st_size>0
+          PY
+          (cd package && zip -0 ../unsigned.apk classes.dex lib/arm64-v8a/*.so assets/x2-q3.gguf assets/x2-q3.sha256)
+          "$bt/zipalign" -P 16 -f 4 unsigned.apk aligned.apk
+          test -n "$SIGNING_SECRET"
+          umask 077
+          key="$(mktemp)"
+          trap 'rm -f "$key"' EXIT
+          export SIGNING_PASSWORD="${SIGNING_SECRET%%:*}"
+          printf '%s' "${SIGNING_SECRET#*:}" | base64 -d > "$key"
+          unset SIGNING_SECRET
+          "$bt/apksigner" sign --ks "$key" --ks-type PKCS12 --ks-key-alias livechinese --ks-pass env:SIGNING_PASSWORD --key-pass env:SIGNING_PASSWORD --out x2-offline.apk aligned.apk
+          "$bt/apksigner" verify --print-certs x2-offline.apk | grep -i 'certificate SHA-256 digest: 75d049ba8c0cf82a518fe2cad70a725df5279257f4d73f74bd681523c75931d4'
+          cp unsigned.apk update-unsigned.apk
+          zip -d update-unsigned.apk assets/x2-q3.gguf
+          "$bt/zipalign" -P 16 -f 4 update-unsigned.apk update-aligned.apk
+          "$bt/apksigner" sign --ks "$key" --ks-type PKCS12 --ks-key-alias livechinese --ks-pass env:SIGNING_PASSWORD --key-pass env:SIGNING_PASSWORD --out x2-update.apk update-aligned.apk
+          "$bt/apksigner" verify --verbose x2-update.apk
+          "$bt/zipalign" -c -P 16 4 x2-update.apk
+          test "$(stat -c%s x2-update.apk)" -lt 50000000
+          "$bt/apksigner" verify --verbose x2-offline.apk
+          "$bt/zipalign" -c -P 16 4 x2-offline.apk
+          python -c 'import zipfile; z=zipfile.ZipFile("x2-offline.apk"); assert z.getinfo("assets/x2-q3.gguf").file_size==1937315648; assert z.getinfo("assets/x2-q3.gguf").compress_type==0'
+          python - <<'PY'
+          import zipfile,tempfile,pathlib,subprocess,re,json,os
+          ndk=pathlib.Path(os.environ["ANDROID_HOME"])/"ndk/27.2.12479018"
+          system={k for k,v in json.loads((ndk/"meta/system_libs.json").read_text()).items() if int(v)<=29}-{"libomp.so","libc++_shared.so"}
+          with zipfile.ZipFile("x2-offline.apk") as z,tempfile.TemporaryDirectory() as tmp:
+              entries=[n for n in z.namelist() if n.startswith("lib/arm64-v8a/") and n.endswith(".so")]
+              names={n.rsplit("/",1)[-1] for n in entries}
+              assert {"libomp.so","libx2bridge.so"}<=names,names
+              for n in entries:
+                  path=z.extract(n,tmp)
+                  info=subprocess.check_output(["readelf","-d",path],text=True)
+                  deps=set(re.findall(r"Shared library: \[([^\]]+)\]",info))
+                  assert deps or "(NEEDED)" not in info
+                  assert not deps-system-names,(n,deps-system-names)
+                  print(n,sorted(deps))
+          PY
+          test "$(stat -c%s x2-offline.apk)" -lt 2147483648
+      - name: Publish experimental APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create x2-a16-offline-${GITHUB_SHA:0:8} x2-offline.apk x2-update.apk --target "$GITHUB_SHA" --prerelease --title "X2 A16 standalone offline APK" --notes "Standalone app with bundled Q3 model and manual load after startup, microphone permission continuation, independent audio capture, and decoder progress diagnostics; no dependency on prior apps. Permanent signing key for future in-place model-free updates. CPU-only experimental 480ms chunk setting; device recognition and latency unverified."
