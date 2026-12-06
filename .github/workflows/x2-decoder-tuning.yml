@@ -1,0 +1,90 @@
+name: X2 decoder batch and thread tuning
+on:
+  push:
+    branches: [x2-a16-performance-audit]
+    paths: ['.github/workflows/x2-decoder-tuning.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  benchmark:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - run: git clone --recursive https://github.com/CrispStrobe/CrispASR.git crisp && git -C crisp checkout b0f7adde4fd06ba2ebdfe2c180a64810adba4384 && git -C crisp submodule update --init --recursive
+      - run: python scripts/patch_x2_native.py
+      - name: Parameterize speculative decoder batch
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          p=Path('crisp/src/voxtral4b.cpp')
+          s=p.read_text()
+          a='const int count=std::min(16,int(s->audio_embeds.size()/d)-s->decode_adapter_pos);'
+          assert s.count(a)==1
+          s=s.replace(a,'const char* batch_env=getenv("X2_DECODER_BATCH"); const int batch=batch_env?std::max(1,std::min(64,atoi(batch_env))):16; const int count=std::min(batch,int(s->audio_embeds.size()/d)-s->decode_adapter_pos);')
+          p.write_text(s)
+          PY
+      - name: Instrument decoder
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          p=Path('crisp/src/voxtral4b.cpp')
+          s=p.read_text()
+          s='#include <chrono>\n'+s
+          a='    ctx->backend_cpu = core_cpu_backend::init();'
+          assert s.count(a)==1
+          s=s.replace(a,'    fprintf(stderr, "X2 requested_gpu=%d actual_cpu=%d\\n", int(params.use_gpu), int(core_cpu_backend::is_cpu(ctx->backend)));\n'+a)
+          a='    ggml_cgraph* gf = voxtral4b_build_graph_llm_kv(ctx, n_past, n_tokens);'
+          assert s.count(a)==1
+          s=s.replace(a,'    auto x2_t0 = std::chrono::steady_clock::now();\n'+a)
+          a='    ggml_tensor* logits_t = ggml_graph_get_tensor(gf, "logits");'
+          assert s.count(a)==1
+          s=s.replace(a,'    auto x2_t1 = std::chrono::steady_clock::now();\n'+a)
+          a='    ggml_backend_tensor_get(logits_t, result, 0, bytes);'
+          assert s.count(a)==1
+          s=s.replace(a,a+'\n    fprintf(stderr, "X2_PROFILE past=%d tokens=%d graph_ms=%.3f read_ms=%.3f bytes=%zu\\n", n_past,n_tokens,std::chrono::duration<double,std::milli>(x2_t1-x2_t0).count(),std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-x2_t1).count(),bytes);')
+          p.write_text(s)
+          PY
+      - name: Build configurable benchmark
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          p=Path("scripts/x2_speech_smoke.cpp")
+          s=p.read_text().replace('setenv("CRISPASR_VOXTRAL4B_FUSED_QKV","0",1);','setenv("CRISPASR_VOXTRAL4B_FUSED_QKV","0",0);').replace('setenv("CRISPASR_VOXTRAL4B_STREAM_CHUNK_MS","960",1);','setenv("CRISPASR_VOXTRAL4B_STREAM_CHUNK_MS","960",0); int ms=atoi(getenv("CRISPASR_VOXTRAL4B_STREAM_CHUNK_MS")); if(ms<80 || ms>960)return 11;').replace('p.n_threads=4;p.use_gpu=false;p.flash_attn=false;','p.n_threads=getenv("X2_THREADS")?atoi(getenv("X2_THREADS")):4;p.use_gpu=getenv("X2_GPU") && atoi(getenv("X2_GPU"));p.flash_attn=getenv("X2_FLASH") && atoi(getenv("X2_FLASH"));').replace('stream_open(c,960,8000)','stream_open(c,ms,8000)').replace('i+=15360','i+=ms*16').replace('15360,pcm.size()-i','ms*16,pcm.size()-i')
+          p.write_text(s)
+          PY
+          cp scripts/x2_speech_smoke.cpp crisp/x2_speech_smoke.cpp
+          printf '\nadd_executable(x2-speech-smoke x2_speech_smoke.cpp)\ntarget_include_directories(x2-speech-smoke PRIVATE src)\ntarget_link_libraries(x2-speech-smoke PRIVATE voxtral4b)\nset_target_properties(x2-speech-smoke PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")\n' >> crisp/CMakeLists.txt
+          cmake -S crisp -B build-speech -DCRISPASR_BUILD_TESTS=OFF -DCRISPASR_BUILD_EXAMPLES=OFF -DCRISPASR_BUILD_SERVER=OFF -DCRISPASR_FFMPEG=OFF -DCMAKE_BUILD_TYPE=Release -DGGML_VULKAN=OFF
+          cmake --build build-speech --target x2-speech-smoke -j 2
+      - name: Fetch unchanged model
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p package/assets model-parts
+          gh release download x2-a16-model-3832e762 --dir model-parts
+          cat model-parts/x2-q3.gguf.part00 model-parts/x2-q3.gguf.part01 > package/assets/x2-q3.gguf
+          cp model-parts/x2-q3.sha256 package/assets/
+          (cd package/assets && sha256sum -c x2-q3.sha256)
+          rm -rf model-parts
+      - run: |
+          sudo apt-get update && sudo apt-get install -y ffmpeg
+          (cd samsung-r2t2 && python3 scripts/prepare_calibration_speech.py)
+      - name: Compare recognition and speed
+        run: |
+          mkdir -p audit
+          for config in 'baseline 0 0 480 4 0 16' 'batch1 0 0 480 4 0 1' 'batch4 0 0 480 4 0 4' 'batch8 0 0 480 4 0 8' 'batch32 0 0 480 4 0 32' 'threads6 0 0 480 6 0 16' 'threads8 0 0 480 8 0 16'; do
+            read -r name fused flash chunk threads gpu batch <<< "$config"
+            set +e
+            X2_DECODER_BATCH="$batch" X2_GPU="$gpu" CRISPASR_VOXTRAL4B_FUSED_QKV="$fused" X2_FLASH="$flash" CRISPASR_VOXTRAL4B_STREAM_CHUNK_MS="$chunk" X2_THREADS="$threads" timeout 600 python3 scripts/x2_speech_gate.py > "audit/$name.log" 2>&1
+            rc=$?
+            set -e
+            echo "$name exit=$rc" | tee -a audit/status.txt
+            cat "audit/$name.log"
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: x2-decoder-tuning
+          path: audit/
